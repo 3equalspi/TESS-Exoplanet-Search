@@ -5,16 +5,27 @@ import sys
 import glob
 import csv
 import time
+import shutil
 import signal
 import warnings
 from contextlib import contextmanager
 import numpy as np
+import matplotlib
+
+# TLS uses multiprocessing. Avoid inheriting a GUI toolkit (for example Tk)
+# into worker processes when plotting is enabled or the user's backend is GUI.
+matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
 import lightkurve as lk
-from astropy.timeseries import BoxLeastSquares
+
+# Spawn workers rather than forking a process that has imported plotting/UI
+# libraries. TLS reads this setting when it creates its worker pool.
+os.environ.setdefault("TLS_MP_START_METHOD", "spawn")
 from transitleastsquares import transitleastsquares
 from vetting import primary_transit_passes
 from lightcurve_io import download_search_result, looks_transient
+from transit_event_search import search_dip_events, pair_dip_events
+from search_helpers import bls_pretriage, transit_coverage
 
 class StepTimeout(Exception):
     pass
@@ -39,26 +50,27 @@ def time_limit(seconds, label="step"):
 #Settings
 SDE_THRESHOLD = 7.0
 PERIOD_MIN = 0.5
-PERIOD_MAX = 20.0
+PERIOD_MAX = 100.0
 MIN_TRANSITS = 3
 TRANSIT_DEPTH_MIN = 0.0001
-FLATTEN_WINDOW = 401
+FLATTEN_WINDOW_DAYS = 5.0
 MAX_POINTS = 200_000
-MIN_OBSERVED_TRANSITS = 5
+MIN_OBSERVED_TRANSITS = 3
 MIN_TRANSIT_COVERAGE_FRAC = 0.2
 SHORT_LONG_SPLIT_DAYS = 3.0
 SHORT_REGIME_DURATIONS = np.linspace(0.02, 0.3, 8)
-LONG_REGIME_DURATIONS = np.linspace(0.1, 0.3, 5)
+LONG_REGIME_DURATIONS = np.linspace(0.1, 0.8, 8)
 # Avoid an unnecessary coarse second bin before TLS.
 TLS_MAX_POINTS = MAX_POINTS
 TLS_OVERSAMPLING_FACTOR = 1
 QUALITY_BITMASK = "hard"
-MAX_MEAN_FLUX_DEVIATION = 0.01
 CATASTROPHIC_FLUX_LOW = 0.5
 CATASTROPHIC_FLUX_HIGH = 1.5
 USE_BLS_PRETRIAGE = True
-BLS_PEAK_SNR_MIN = 6.0
-BLS_N_PERIODS = 15_000
+BLS_PEAK_SNR_MIN = 5.0
+BLS_N_PERIODS = 30_000
+EVENT_SEARCH_MIN_SNR = 6.0
+EVENT_SEARCH_MAX_CANDIDATES = 250
 MASK_AND_RESEARCH_PASSES = 3
 CACHE_DIR = "tess_lc_cache"
 SAVE_DIR = os.environ.get("TESS_PLOT_DIR", "tess_candidate_plots")
@@ -114,6 +126,35 @@ def _purge_cache_for_tic(tic_id):
                 pass
     return removed
 
+
+def _cleanup_downloads_for_tic(tic_id):
+    """Remove this target's downloaded MAST products, preserving all ledgers."""
+    download_root = os.path.join(CACHE_DIR, "mastDownload")
+    pattern = os.path.join(download_root, "*", f"*{int(tic_id):016d}*")
+    removed_files = 0
+    removed_bytes = 0
+    for path in glob.glob(pattern):
+        if not os.path.exists(path):
+            continue
+        try:
+            if os.path.isdir(path):
+                for root, _, files in os.walk(path):
+                    for name in files:
+                        file_path = os.path.join(root, name)
+                        try:
+                            removed_bytes += os.path.getsize(file_path)
+                            removed_files += 1
+                        except OSError:
+                            pass
+                shutil.rmtree(path)
+            else:
+                removed_bytes += os.path.getsize(path)
+                os.remove(path)
+                removed_files += 1
+        except OSError as exc:
+            print(f"  -> Could not remove cached download {path}: {exc}", flush=True)
+    return removed_files, removed_bytes
+
 def _looks_transient(msg):
     return looks_transient(msg)
 
@@ -140,7 +181,7 @@ def get_stitched_lc(tic_id):
                 source = "QLP"
             if len(search) == 0:
                 print(f"  -> No SPOC or QLP data for TIC {tic_id}")
-                return None
+                return None, None
 
             print(f"  -> Downloading {len(search)} {source} sector(s)...", flush=True)
             t0 = time.time()
@@ -167,7 +208,7 @@ def get_stitched_lc(tic_id):
                     )
             print(f"  -> Download done ({time.time()-t0:.1f}s)", flush=True)
             if lc_coll is None:
-                return None
+                return None, None
             t_step = time.time()
             with time_limit(CLEAN_STEP_TIMEOUT_S, "stitch"):
                 lc = lc_coll.stitch()
@@ -185,9 +226,19 @@ def get_stitched_lc(tic_id):
                 lc = lc.remove_nans().remove_outliers(sigma_lower=15, sigma_upper=5)
             print(f"     cleaned (pass 1): {len(lc)} points ({time.time()-t_step:.1f}s)", flush=True)
 
+            # Preserve a pre-flattened normalized copy for isolated-event
+            # searches; aggressive flattening can attenuate long single dips.
+            lc_events = lc.copy().normalize()
+
             t_step = time.time()
             with time_limit(CLEAN_STEP_TIMEOUT_S, "flatten"):
-                lc = lc.flatten(window_length=FLATTEN_WINDOW)
+                cadence = float(np.nanmedian(np.diff(lc.time.value)))
+                window_length = max(101, int(round(FLATTEN_WINDOW_DAYS / cadence)))
+                if window_length % 2 == 0:
+                    window_length += 1
+                max_odd_window = len(lc) if len(lc) % 2 else len(lc) - 1
+                window_length = min(window_length, max(3, max_odd_window))
+                lc = lc.flatten(window_length=window_length)
             print(f"     flattened: {len(lc)} points ({time.time()-t_step:.1f}s)", flush=True)
             t_step = time.time()
             with time_limit(CLEAN_STEP_TIMEOUT_S, "clean pass 2"):
@@ -198,24 +249,35 @@ def get_stitched_lc(tic_id):
             with time_limit(CLEAN_STEP_TIMEOUT_S, "normalize"):
                 lc = lc.normalize()
             print(f"     normalized ({time.time()-t_step:.1f}s)", flush=True)
-            yv = lc.flux.value
-            print(f"     flux diagnostics: mean={np.mean(yv):.4f} median={np.median(yv):.4f} "
-                  f"min={np.min(yv):.4f} max={np.max(yv):.4f}", flush=True)
-            print(f"       p0.1={np.percentile(yv,0.1):.4f} p1={np.percentile(yv,1):.4f} "
-                  f"p99={np.percentile(yv,99):.4f} p99.9={np.percentile(yv,99.9):.4f}", flush=True)
+            yv = np.asarray(lc.flux.value, dtype=float)
+            finite = np.isfinite(yv)
+            finite_fraction = float(finite.mean()) if len(yv) else 0.0
+            if finite_fraction < 0.95:
+                print(f"     -> WARNING: only {finite_fraction*100:.1f}% of normalized flux is finite", flush=True)
+            yv = yv[finite]
+            if len(yv) < 100:
+                print("  -> Too few finite normalized cadences; skipping this light curve.", flush=True)
+                return None, None
+            q01, q99 = np.percentile(yv, [1, 99])
+            med_flux = float(np.median(yv))
+            robust_scatter = 1.4826 * float(np.median(np.abs(yv - med_flux)))
+            print(f"     flux diagnostics: mean={np.mean(yv):.4f} median={med_flux:.4f} "
+                  f"robust_scatter={robust_scatter*1e3:.2f} ppt p1={q01:.4f} p99={q99:.4f}", flush=True)
+            if abs(med_flux - 1.0) > 0.05:
+                print("     -> WARNING: normalized median is more than 5% from unity; inspect sector normalization.", flush=True)
             n_catastrophic = int(np.sum((yv < CATASTROPHIC_FLUX_LOW) | (yv > CATASTROPHIC_FLUX_HIGH)))
             if n_catastrophic > 0:
                 print(f"     -> removing {n_catastrophic} catastrophic point(s) "
                       f"(flux < {CATASTROPHIC_FLUX_LOW} or > {CATASTROPHIC_FLUX_HIGH})", flush=True)
-                lc = lc[(yv >= CATASTROPHIC_FLUX_LOW) & (yv <= CATASTROPHIC_FLUX_HIGH)]
+                keep = np.isfinite(lc.flux.value) & (lc.flux.value >= CATASTROPHIC_FLUX_LOW) & (lc.flux.value <= CATASTROPHIC_FLUX_HIGH)
+                lc = lc[keep]
+            if n_catastrophic / max(1, len(yv)) > 0.01:
+                print("     -> WARNING: more than 1% of cadences were outside the broad catastrophic-flux limits; retaining the usable curve for review.", flush=True)
+            if len(lc.time) < 100:
+                print("  -> Too few cadences remain after removing non-finite/extreme values; skipping this light curve.", flush=True)
+                return None, None
 
-            mean_flux = float(np.nanmean(lc.flux.value))
-            if not np.isfinite(mean_flux) or abs(mean_flux - 1) > MAX_MEAN_FLUX_DEVIATION:
-                print(f"  -> Post-cleaning mean flux is {mean_flux:.3f} (should be ~1). "
-                      f"Data still looks contaminated (stray light / cosmic rays?); skipping.")
-                return None
-
-            return lc
+            return lc, lc_events
 
         except StepTimeout as e:
             last_err = e
@@ -248,29 +310,6 @@ def get_stitched_lc(tic_id):
             raise RuntimeError(f"{stage} failed for TIC {tic_id}: {type(e).__name__}: {e}") from e
 
     raise RuntimeError(f"{stage} failed for TIC {tic_id} after {DOWNLOAD_MAX_ATTEMPTS} attempts: {last_err}")
-
-def bls_pretriage(lc, period_min=PERIOD_MIN, period_max=PERIOD_MAX, durations=None):
-    durations = SHORT_REGIME_DURATIONS if durations is None else durations
-    t = lc.time.value
-    y = lc.flux.value
-    dy = lc.flux_err.value
-    period_max = min(period_max, (t[-1] - t[0]) / 2)
-    if period_max <= period_min:
-        return False, 0.0, np.nan
-
-    period_grid = np.exp(np.linspace(np.log(period_min), np.log(period_max), BLS_N_PERIODS))
-
-    model = BoxLeastSquares(t, y, dy)
-    result = model.power(period_grid, durations, oversample=5)
-    power = result.power
-    if not np.isfinite(power).any():
-        return True, np.nan, np.nan
-
-    med = np.nanmedian(power)
-    mad = np.nanmedian(np.abs(power - med)) * 1.4826 + 1e-12
-    peak_snr = (np.nanmax(power) - med) / mad
-    best_period = result.period[np.nanargmax(power)]
-    return peak_snr >= BLS_PEAK_SNR_MIN, peak_snr, best_period
 
 TLS_USE_DY = False
 
@@ -305,30 +344,155 @@ def run_tls(lc, period_min=PERIOD_MIN, period_max=PERIOD_MAX):
     )
     return results
 
-def transit_coverage(lc, tls_results):
-    period = tls_results.period
-    epoch = tls_results.T0
-    duration = tls_results.duration
-    if period <= 0 or np.isnan(period):
-        return 0.0, 0
+def compare_transit_with_sinusoids(lc, tls_results):
+    """Compare a fixed-ephemeris box model with sinusoids at P, P/2 and 2P.
 
-    t = lc.time.value
-    t_start, t_end = t[0], t[-1]
+    This is a caution diagnostic, not a rejection rule: active stars can host
+    planets, and this simple comparison does not model quasi-periodic activity.
+    """
+    t = np.asarray(lc.time.value, dtype=float)
+    y = np.asarray(lc.flux.value, dtype=float)
+    good = np.isfinite(t) & np.isfinite(y)
+    t, y = t[good], y[good]
+    if len(t) < 30:
+        return {"sinusoid_preferred": None, "best_sine_period": np.nan,
+                "bic_improvement": np.nan, "oot_scatter_over_depth": np.nan}
+    period = float(tls_results.period)
+    duration = float(tls_results.duration)
+    epoch = float(tls_results.T0)
+    phase = ((t - epoch + period / 2) % period) - period / 2
+    in_transit = np.abs(phase) <= duration / 2
+    if in_transit.sum() < 2 or (~in_transit).sum() < 10:
+        return {"sinusoid_preferred": None, "best_sine_period": np.nan,
+                "bic_improvement": np.nan, "oot_scatter_over_depth": np.nan}
+    box_x = np.column_stack((np.ones(len(t)), -in_transit.astype(float)))
+    box_coef, *_ = np.linalg.lstsq(box_x, y, rcond=None)
+    box_resid = y - box_x @ box_coef
+    rss_box = max(float(np.sum(box_resid**2)), 1e-30)
+    best = None
+    for sine_period in (period / 2, period, 2 * period):
+        angle = 2 * np.pi * (t - t[0]) / sine_period
+        matrix = np.column_stack((np.ones(len(t)), np.sin(angle), np.cos(angle)))
+        coef, *_ = np.linalg.lstsq(matrix, y, rcond=None)
+        residual = y - matrix @ coef
+        rss = max(float(np.sum(residual**2)), 1e-30)
+        bic = len(t) * np.log(rss / len(t)) + 3 * np.log(len(t))
+        if best is None or bic < best[0]:
+            best = (bic, sine_period)
+    bic_box = len(t) * np.log(rss_box / len(t)) + 2 * np.log(len(t))
+    bic_improvement = float(bic_box - best[0])  # positive favors sine model
+    median_out = float(np.median(y[~in_transit]))
+    oot_scatter = 1.4826 * float(np.median(np.abs(y[~in_transit] - median_out)))
+    depth = max(float(np.median(y[~in_transit]) - np.median(y[in_transit])), 1e-12)
+    return {"sinusoid_preferred": bool(bic_improvement > 10),
+            "best_sine_period": float(best[1]), "bic_improvement": bic_improvement,
+            "oot_scatter_over_depth": float(oot_scatter / depth)}
 
-    transit_times = np.arange(epoch, t_end, period)
-    transit_times = transit_times[transit_times >= t_start]
 
-    total = len(transit_times)
-    observed = 0
-    half_dur = duration * 0.5
+EVENT_LOG = os.path.join(CACHE_DIR, "event_candidates.csv")
 
-    for tt in transit_times:
-        in_window = (t >= tt - half_dur) & (t <= tt + half_dur)
-        if np.any(in_window):
-            observed += 1
 
-    frac = observed / total if total > 0 else 0.0
-    return frac, observed
+def record_event_candidates(tic_id, events, pairs):
+    if not events and not pairs:
+        return
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    fields = ["tic_id", "candidate_type", "event1_btjd", "event2_btjd",
+              "separation_days", "period_aliases_days", "duration_hours",
+              "depth_ppt", "snr", "red_noise_ppt", "n_in", "n_out", "status"]
+    if os.path.exists(EVENT_LOG) and os.path.getsize(EVENT_LOG) > 0:
+        try:
+            with open(EVENT_LOG, newline="", encoding="utf-8-sig") as existing:
+                reader = csv.DictReader(existing)
+                old_fields = reader.fieldnames or []
+                old_rows = list(reader)
+            if any(field not in old_fields for field in fields):
+                tmp_path = EVENT_LOG + ".tmp"
+                with open(tmp_path, "w", newline="", encoding="utf-8") as migrated:
+                    writer = csv.DictWriter(migrated, fieldnames=fields)
+                    writer.writeheader()
+                    for old_row in old_rows:
+                        writer.writerow({field: old_row.get(field, "") for field in fields})
+                os.replace(tmp_path, EVENT_LOG)
+        except (OSError, csv.Error) as exc:
+            raise RuntimeError(f"Could not safely update event log schema at {EVENT_LOG}: {exc}") from exc
+    new_file = not os.path.exists(EVENT_LOG) or os.path.getsize(EVENT_LOG) == 0
+    with open(EVENT_LOG, "a", newline="", encoding="utf-8") as output:
+        writer = csv.DictWriter(output, fieldnames=fields)
+        if new_file:
+            writer.writeheader()
+        paired_centers = [value for pair in pairs
+                          for value in (pair["first_event_btjd"], pair["second_event_btjd"])]
+        for event in events:
+            in_pair = any(abs(event["mid_time_btjd"] - center) < 1e-6 for center in paired_centers)
+            writer.writerow({
+                "tic_id": int(tic_id), "candidate_type": "event_in_pair" if in_pair else "single_event",
+                "event1_btjd": event["mid_time_btjd"], "event2_btjd": "",
+                "separation_days": "", "period_aliases_days": "",
+                "duration_hours": event["duration_days"] * 24,
+                "depth_ppt": event["depth"] * 1e3, "snr": event["snr"],
+                "red_noise_ppt": event.get("red_noise", 0.0) * 1e3,
+                "n_in": event["n_in"], "n_out": event["n_out"],
+                "status": "PERIOD_UNCONSTRAINED_NEEDS_FOLLOWUP",
+            })
+        for pair in pairs:
+            writer.writerow({
+                "tic_id": int(tic_id), "candidate_type": "two_event_pair",
+                "event1_btjd": pair["first_event_btjd"], "event2_btjd": pair["second_event_btjd"],
+                "separation_days": pair["separation_days"],
+                "period_aliases_days": ";".join(f"{p:.6f}" for p in pair["period_aliases_days"]),
+                "duration_hours": pair["duration_days"] * 24,
+                "depth_ppt": pair["depth"] * 1e3, "snr": pair["snr_min"],
+                "red_noise_ppt": "",
+                "n_in": "", "n_out": "", "status": "POSSIBLE_PAIR_PERIOD_ALIASES_NEED_FOLLOWUP",
+            })
+
+
+def plot_event_candidates(lc, events, tic_id):
+    """Plot screened short-duration events for a vetted periodic target."""
+    if not events:
+        return
+    t = np.asarray(lc.time.value, dtype=float)
+    y = np.asarray(lc.flux.value, dtype=float)
+    fig, (ax, list_ax) = plt.subplots(
+        2, 1, figsize=(14, 7), gridspec_kw={"height_ratios": [3, 1.5]}
+    )
+    ax.plot(t, y, "k.", ms=1, alpha=0.4, rasterized=True)
+    windows = sorted((event["mid_time_btjd"] - event["duration_days"] / 2,
+                      event["mid_time_btjd"] + event["duration_days"] / 2)
+                     for event in events)
+    merged = []
+    for start, end in windows:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    for start, end in merged:
+        ax.axvspan(start, end, color="tab:red", alpha=0.16, linewidth=0)
+    ax.set(xlabel="BTJD", ylabel="Normalized flux",
+           title=f"TIC {tic_id}: short-duration event candidates (period not established)")
+
+    ranked = sorted(events, key=lambda event: event["snr"], reverse=True)[:12]
+    list_ax.axis("off")
+    list_ax.text(0.0, 1.0,
+                 "Top event candidates (full measurements are in event_candidates.csv)",
+                 transform=list_ax.transAxes, va="top", fontsize=10, weight="bold")
+    lines = ["rank   BTJD       duration   depth (ppt)   local SNR   red noise (ppt)"]
+    lines.extend(
+        f"{rank:>4}  {event['mid_time_btjd']:>9.2f}  "
+        f"{event['duration_days']*24:>7.2f} h  "
+        f"{event['depth']*1e3:>9.2f}      {event['snr']:>7.1f}  "
+        f"{event.get('red_noise', 0.0)*1e3:>10.2f}"
+        for rank, event in enumerate(ranked, 1)
+    )
+    list_ax.text(0.0, 0.86, "\n".join(lines), transform=list_ax.transAxes,
+                 va="top", family="monospace", fontsize=9)
+    fig.tight_layout()
+    os.makedirs(SAVE_DIR, exist_ok=True)
+    path = os.path.join(SAVE_DIR, f"TIC{tic_id}_event_candidates.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  -> Event-search plot saved to {path}")
+
 
 MASK_MARGIN_FACTOR = 0.75  # mask +/- this many transit durations around each predicted center
 
@@ -343,7 +507,7 @@ def mask_transits(lc, period, epoch, duration, margin_factor=MASK_MARGIN_FACTOR)
           f"(P={period:.4f}d, dur={duration*24:.2f}h) before re-searching residual", flush=True)
     return lc[~in_transit]
 
-def _phase_bin_numpy(phase, flux, n_bins):
+def _phase_bin_numpy(phase, flux, n_bins, phase_range=None):
     phase = np.asarray(phase, dtype=float)
     flux = np.asarray(flux, dtype=float)
 
@@ -355,9 +519,17 @@ def _phase_bin_numpy(phase, flux, n_bins):
     if len(phase) == 0:
         return np.array([]), np.array([])
 
-    phase = ((phase + 0.5) % 1.0) - 0.5
+    if phase_range is None:
+        phase = ((phase + 0.5) % 1.0) - 0.5
+        phase_min, phase_max = -0.5, 0.5
+    else:
+        phase_min, phase_max = map(float, phase_range)
+        in_range = (phase >= phase_min) & (phase <= phase_max)
+        phase, flux = phase[in_range], flux[in_range]
+        if len(phase) == 0 or phase_max <= phase_min:
+            return np.array([]), np.array([])
 
-    edges = np.linspace(-0.5, 0.5, int(n_bins) + 1)
+    edges = np.linspace(phase_min, phase_max, int(n_bins) + 1)
 
     indices = np.digitize(phase, edges) - 1
 
@@ -399,7 +571,10 @@ def vet_candidate(lc, tls_results):
     duration = float(tls_results.duration)
     depth = 1.0 - float(tls_results.depth)
     cadence_days = float(np.nanmedian(np.diff(np.asarray(lc.time.value, dtype=float))))
-    cadence_resolved = bool(np.isfinite(cadence_days) and cadence_days <= duration / 2.0)
+    # Require at least three samples across the fitted event. Two samples can
+    # make an unresolved, one-cadence dip look like a precise transit duration.
+    duration_cadences = duration / cadence_days if cadence_days > 0 else 0.0
+    cadence_resolved = bool(np.isfinite(duration_cadences) and duration_cadences >= 3.0)
 
     if (
         not np.isfinite(period)
@@ -421,6 +596,7 @@ def vet_candidate(lc, tls_results):
             "passed": False,
             "resolvable": False,
             "cadence_days": cadence_days,
+            "duration_cadences": duration_cadences,
             "cadence_resolved": False,
             "primary_depth": np.nan,
             "primary_ok": False,
@@ -449,6 +625,10 @@ def vet_candidate(lc, tls_results):
         f"     vetting phase bins: "
         f"2x={n_bins_2x}, 1x={n_bins_1x}",
         flush=True,
+    )
+    print(
+        f"     fitted duration spans {duration_cadences:.2f} cadences "
+        "(need >=3.00 for a resolved duration)", flush=True,
     )
     time = np.asarray(
         lc.time.value,
@@ -481,6 +661,7 @@ def vet_candidate(lc, tls_results):
             "passed": False,
             "resolvable": False,
             "cadence_days": cadence_days,
+            "duration_cadences": duration_cadences,
             "cadence_resolved": False,
             "primary_depth": np.nan,
             "primary_ok": False,
@@ -706,6 +887,7 @@ def vet_candidate(lc, tls_results):
         "passed": passed,
         "resolvable": resolvable,
         "cadence_days": cadence_days,
+        "duration_cadences": duration_cadences,
         "cadence_resolved": cadence_resolved,
         "primary_depth": depth_even,
         "primary_ok": primary_ok,
@@ -719,29 +901,53 @@ def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
     t = lc.time.value
     y = lc.flux.value
     axes[0].plot(t, y, 'k.', markersize=1, alpha=0.6)
-    transit_times = np.arange(epoch, t[-1], period)
+    cadence = float(vet.get("cadence_days", np.nan))
+    transit_times = np.arange(epoch, t[-1] + period, period)
     transit_times = transit_times[(transit_times >= t[0]) & (transit_times <= t[-1])]
+    # Mark only predicted transits with nearby observations; drawing thousands
+    # of unobserved epochs across sector gaps turns the time series solid red.
+    sorted_t = np.sort(np.asarray(t, dtype=float))
+    tolerance = max(duration / 2 + (cadence if np.isfinite(cadence) else 0.0), 0.0)
     for tt in transit_times:
-        axes[0].axvline(tt, color='r', alpha=0.3, lw=1)
+        pos = np.searchsorted(sorted_t, tt)
+        nearest = min((abs(sorted_t[j] - tt) for j in (pos - 1, pos) if 0 <= j < len(sorted_t)),
+                      default=np.inf)
+        if nearest <= tolerance:
+            axes[0].axvline(tt, color='r', alpha=0.22, lw=0.8)
     axes[0].set_xlabel("Time (BTJD)")
     axes[0].set_ylabel("Normalised flux")
     title_suffix = f" [{pass_suffix}]" if pass_suffix else ""
     axes[0].set_title(f"TIC {tic_id}{title_suffix}: P={period:.3f} d  Depth={vet['depth']*1e3:.2f} ppt")
-    fold = lc.fold(period=period, epoch_time=epoch, normalize_phase=True)
-    fold.scatter(ax=axes[1], c='k', alpha=0.4)
-    plot_n_bins = int(np.clip(6 * period / max(duration, 1e-6), 50, 2000))
-    phase = np.asarray(fold.phase.value, dtype=float)
-    flux = np.asarray(fold.flux.value, dtype=float)
-    binned_phase, binned_flux = _phase_bin_numpy(phase, flux, plot_n_bins)
+    phase = ((np.asarray(t, dtype=float) - epoch + period / 2) % period) / period - 0.5
+    flux = np.asarray(y, dtype=float)
+    # Keep enough context to see an unexpectedly short fit against the full
+    # transit shape; scale the binned view to the displayed window.
+    window_half_phase = max(2 * duration / period, 0.06)
+    in_view = np.abs(phase) <= window_half_phase
+    axes[1].scatter(phase[in_view], flux[in_view], c='k', alpha=0.35, s=5,
+                    rasterized=True, label=f"{int(in_view.sum())} cadences")
+    plot_n_bins = 80
+    binned_phase, binned_flux = _phase_bin_numpy(
+        phase[in_view], flux[in_view], plot_n_bins,
+        phase_range=(-window_half_phase, window_half_phase),
+    )
     if len(binned_phase) > 0:
         axes[1].scatter(binned_phase, binned_flux, c='r', s=20, zorder=5,
-                        label=f'{plot_n_bins} bins')
+                        label=f'{len(binned_phase)} occupied bins')
         axes[1].legend(loc='best')
 
     axes[1].set_xlabel("Phase")
     axes[1].set_ylabel("Normalised flux")
-    axes[1].set_xlim(-2*duration/period, 2*duration/period)
-    axes[1].set_title(f"Folded transit (internal screen passed = {vet['passed']}; novelty unchecked)")
+    axes[1].set_xlim(-window_half_phase, window_half_phase)
+    duration_note = "duration under-resolved" if not vet.get("cadence_resolved", False) else "duration resolved"
+    expected_hours = vet.get("expected_duration_hours")
+    expected_note = (f"; expected {expected_hours:.2f} h "
+                     f"({vet.get('duration_ratio_to_expected', np.nan):.2f}x fit/expected)"
+                     if expected_hours is not None else "")
+    axes[1].set_title(
+        f"Folded transit: T14={duration*24:.2f} h ({duration_note}{expected_note}); "
+        f"internal screen passed={vet['passed']}; novelty unchecked"
+    )
     plt.tight_layout()
     os.makedirs(SAVE_DIR, exist_ok=True)
     fname_suffix = f"_{pass_suffix.replace(' ', '')}" if pass_suffix else ""
@@ -786,14 +992,20 @@ def mark_processed(tic_id):
         f.write(f"{tic_id}\n")
 
 def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration, sde,
-                           coverage_frac, n_obs, basic_gates_passed, vet=None):
+                           coverage_frac, n_obs, basic_gates_passed, vet=None, variability=None,
+                           expected_duration_hours=None, duration_ratio_to_expected=None,
+                           duration_matches_expected=None):
     """Persist TLS detections for follow-up review, including signals failing basic gates."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     fields = ["tic_id", "search_pass", "period_days", "epoch_btjd", "depth",
               "duration_days", "sde", "coverage_fraction", "observed_transits",
+              "duration_cadences", "cadence_resolved",
+              "expected_duration_hours", "duration_ratio_to_expected",
+              "duration_matches_expected",
               "basic_gates_passed", "initial_vet_passed", "initial_vet_resolvable",
               "internal_transit_shape_passed", "novelty_status", "planet_status",
-              "odd_even_diff", "secondary_depth"]
+              "odd_even_diff", "secondary_depth", "sinusoid_preferred",
+              "best_sine_period", "sinusoid_bic_improvement", "oot_scatter_over_depth"]
     # Extend older candidate logs without discarding rows or misaligning CSV columns.
     if os.path.exists(CANDIDATE_LOG):
         try:
@@ -814,13 +1026,17 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
                 os.replace(tmp_path, CANDIDATE_LOG)
         except (OSError, csv.Error) as exc:
             raise RuntimeError(f"Could not safely update candidate log schema at {CANDIDATE_LOG}: {exc}") from exc
-    key = (str(tic_id), str(search_pass), f"{float(period):.6f}")
+    expected_key = (f"{float(expected_duration_hours):.3f}"
+                    if expected_duration_hours is not None else "")
+    key = (str(tic_id), str(search_pass), f"{float(period):.6f}", expected_key)
     if os.path.exists(CANDIDATE_LOG):
         try:
             with open(CANDIDATE_LOG, newline="") as existing:
                 for old in csv.DictReader(existing):
                     if (old.get("tic_id"), old.get("search_pass"),
-                        f"{float(old.get('period_days') or 0):.6f}") == key:
+                        f"{float(old.get('period_days') or 0):.6f}",
+                        f"{float(old.get('expected_duration_hours') or 0):.3f}"
+                        if old.get("expected_duration_hours") else "") == key:
                         return
         except (OSError, ValueError, csv.Error):
             pass
@@ -829,6 +1045,11 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
         "period_days": float(period), "epoch_btjd": float(epoch), "depth": float(depth),
         "duration_days": float(duration), "sde": float(sde),
         "coverage_fraction": float(coverage_frac), "observed_transits": int(n_obs),
+        "duration_cadences": vet.get("duration_cadences", "") if vet else "",
+        "cadence_resolved": vet.get("cadence_resolved", "") if vet else "",
+        "expected_duration_hours": expected_duration_hours if expected_duration_hours is not None else "",
+        "duration_ratio_to_expected": duration_ratio_to_expected if duration_ratio_to_expected is not None else "",
+        "duration_matches_expected": duration_matches_expected if duration_matches_expected is not None else "",
         "basic_gates_passed": bool(basic_gates_passed),
         "initial_vet_passed": vet.get("passed", "") if vet else "",
         "initial_vet_resolvable": vet.get("resolvable", "") if vet else "",
@@ -837,6 +1058,10 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
         "planet_status": "NOT_ESTABLISHED",
         "odd_even_diff": vet.get("odd_even_diff", "") if vet else "",
         "secondary_depth": vet.get("secondary_depth", "") if vet else "",
+        "sinusoid_preferred": variability.get("sinusoid_preferred", "") if variability else "",
+        "best_sine_period": variability.get("best_sine_period", "") if variability else "",
+        "sinusoid_bic_improvement": variability.get("bic_improvement", "") if variability else "",
+        "oot_scatter_over_depth": variability.get("oot_scatter_over_depth", "") if variability else "",
     }
     header = not os.path.exists(CANDIDATE_LOG) or os.path.getsize(CANDIDATE_LOG) == 0
     with open(CANDIDATE_LOG, "a", newline="") as output:
@@ -848,14 +1073,40 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Search TESS light curves for transit-like signals.")
+    parser.add_argument("--tic", type=int, help="Search one TIC ID directly")
     parser.add_argument("--targets-file", help="CSV with tic_id or one TIC ID per line")
     parser.add_argument("--limit", type=int, default=0, help="Maximum targets to process")
+    parser.add_argument("--period-max", type=float, default=PERIOD_MAX,
+                        help=f"Maximum periodic-search period in days (default: {PERIOD_MAX:g}; capped by baseline)")
+    parser.add_argument("--expected-duration-hours", type=float,
+                        help="Known transit duration in hours for a benchmark; fitted durations outside the tolerance fail the basic gate")
+    parser.add_argument("--duration-tolerance-frac", type=float, default=0.5,
+                        help="Allowed fractional difference from --expected-duration-hours (default: 0.5)")
+    parser.add_argument("--skip-event-search", action="store_true",
+                        help="Skip the separate single/two-event dip scan")
+    parser.add_argument("--fast", action="store_true",
+                        help="Allow the BLS pre-triage to skip TLS when its quick scan is weak (faster, lower recall)")
     args = parser.parse_args()
-    selected_targets = load_targets_file(args.targets_file) if args.targets_file else TARGET_LIST
+    if not np.isfinite(args.period_max) or args.period_max < PERIOD_MIN:
+        parser.error(f"--period-max must be finite and at least {PERIOD_MIN:g} days")
+    if args.expected_duration_hours is not None and (
+            not np.isfinite(args.expected_duration_hours) or args.expected_duration_hours <= 0):
+        parser.error("--expected-duration-hours must be finite and positive")
+    if (not np.isfinite(args.duration_tolerance_frac)
+            or not 0 <= args.duration_tolerance_frac < 1):
+        parser.error("--duration-tolerance-frac must be finite and in [0, 1)")
+    if args.tic is not None and args.targets_file:
+        parser.error("use either --tic or --targets-file, not both")
+    if args.tic is not None and args.tic <= 0:
+        parser.error("--tic must be a positive integer")
+    selected_targets = ([args.tic] if args.tic is not None else
+                        load_targets_file(args.targets_file) if args.targets_file else TARGET_LIST)
     if args.limit > 0:
         selected_targets = selected_targets[:args.limit]
     processed = load_processed()
-    remaining = [t for t in selected_targets if str(t) not in processed]
+    # An explicit single-TIC request is an intentional rerun even if it is in
+    # the batch ledger; batch target lists continue to skip processed TICs.
+    remaining = selected_targets if args.tic is not None else [t for t in selected_targets if str(t) not in processed]
     print(f"Searching {len(selected_targets)} stars "
           f"({len(processed)} already done in a previous run, {len(remaining)} remaining).\n")
     for i, tic_id in enumerate(remaining):
@@ -865,9 +1116,10 @@ if __name__ == "__main__":
         print(f"Processing TIC {tic_id}...")
 
         download_succeeded = False
+        event_plot_data = None
         try:
             try:
-                lc = get_stitched_lc(tic_id)
+                lc, lc_events = get_stitched_lc(tic_id)
                 download_succeeded = True
             except Exception as e:
                 print(f"  -> Retrieval failed for TIC {tic_id}; it remains unprocessed and can be retried: {type(e).__name__}: {e}", flush=True)
@@ -888,11 +1140,26 @@ if __name__ == "__main__":
             median_cadence = float(np.median(np.diff(lc.time.value))) if len(lc.time) > 1 else 0.0
             duty_cycle = (len(lc.time) * median_cadence / baseline_days) if baseline_days > 0 else 0.0
             print(f"  -> Observational duty cycle: {duty_cycle*100:.1f}% of the {baseline_days:.0f}-day baseline has data")
+            if not args.skip_event_search:
+                try:
+                    event_candidates = search_dip_events(
+                        lc_events.time.value, lc_events.flux.value, lc_events.flux_err.value,
+                        min_snr=EVENT_SEARCH_MIN_SNR,
+                        max_candidates=EVENT_SEARCH_MAX_CANDIDATES,
+                    )
+                    event_pairs = pair_dip_events(event_candidates, max_period=args.period_max)
+                    record_event_candidates(tic_id, event_candidates, event_pairs)
+                    event_plot_data = (lc_events, event_candidates)
+                    print(f"  -> Isolated-event scan: {len(event_candidates)} dip(s) above "
+                          f"{EVENT_SEARCH_MIN_SNR:.1f} local SNR; showing the top "
+                          f"{len(event_pairs)} depth-consistent pair(s) (maximum 50). "
+                          "Pairs do not establish a period or planet.", flush=True)
+                except Exception as exc:
+                    print(f"  -> Isolated-event scan unavailable: {type(exc).__name__}: {exc}", flush=True)
             if duty_cycle < 0.25 * MIN_TRANSIT_COVERAGE_FRAC:
-                print(f"  -> Too little of the baseline is actually observed for most periods to "
-                      f"reach the {MIN_TRANSIT_COVERAGE_FRAC*100:.0f}% coverage requirement - "
-                      f"skipping BLS/TLS for this star.")
-                continue
+                print("  -> Low global duty cycle reflects long observing gaps; periodic search "
+                      "will continue. Candidate coverage is checked within observed sectors.",
+                      flush=True)
             lc_search = lc
             for search_pass in range(1, MASK_AND_RESEARCH_PASSES + 1):
                 if search_pass > 1:
@@ -904,24 +1171,31 @@ if __name__ == "__main__":
                     t_bls = time.time()
                     try:
                         with time_limit(BLS_TIMEOUT_S, "BLS pre-triage"):
-                            bls_passed, peak_snr, best_bls_period = bls_pretriage(lc_search)
+                            bls_passed, peak_snr, best_bls_period = bls_pretriage(
+                                lc_search, PERIOD_MIN, args.period_max,
+                                SHORT_REGIME_DURATIONS, LONG_REGIME_DURATIONS,
+                                split_days=SHORT_LONG_SPLIT_DAYS,
+                                n_periods=BLS_N_PERIODS, min_snr=BLS_PEAK_SNR_MIN)
                     except StepTimeout as e:
                         print(f"  -> {e} - stopping search passes for this star.")
                         break
-                    print(f"  -> BLS pre-triage: peak SNR={peak_snr:.1f} at P~{best_bls_period:.2f}d "
-                          f"({time.time()-t_bls:.1f}s)")
-                    if not bls_passed:
-                        if search_pass == 1:
-                            print("  -> No plausible periodic dip in fast scan, skipping expensive TLS run.")
-                        else:
-                            print("  -> No further significant signal in the residual - stopping here.")
+                    if np.isfinite(peak_snr) and np.isfinite(best_bls_period):
+                        print(f"  -> BLS pre-triage: peak SNR={peak_snr:.1f} at P~{best_bls_period:.2f}d "
+                              f"({time.time()-t_bls:.1f}s)")
+                    else:
+                        print("  -> BLS pre-triage produced no finite statistic; treating it as "
+                              "inconclusive and continuing to TLS.", flush=True)
+                    if np.isfinite(peak_snr) and not bls_passed and args.fast:
+                        print("  -> BLS pre-triage below threshold; stopping this TLS pass because --fast is enabled.")
                         break
+                    if np.isfinite(peak_snr) and not bls_passed:
+                        print("  -> BLS pre-triage is weak; continuing to TLS in recall-first mode.")
 
                 print("  -> Running TLS search (this can take several minutes)...", flush=True)
                 t_tls = time.time()
                 try:
                     with time_limit(TLS_TIMEOUT_S, "TLS search"):
-                        tls_results = run_tls(lc_search)
+                        tls_results = run_tls(lc_search, period_max=args.period_max)
                 except StepTimeout as e:
                     print(f"  -> {e} - stopping search passes for this star.")
                     break
@@ -943,6 +1217,17 @@ if __name__ == "__main__":
                 print(f"  -> Period: {period:.4f} d, SDE={sde:.2f}, Depth={depth*1e3:.2f} ppt, "
                       f"Duration={duration*24:.2f} h")
                 print(f"  -> Transits with data: {n_obs} ({coverage_frac*100:.1f}%)")
+                expected_duration_hours = args.expected_duration_hours
+                duration_ratio_to_expected = None
+                duration_matches_expected = None
+                if expected_duration_hours is not None:
+                    duration_ratio_to_expected = duration * 24 / expected_duration_hours
+                    duration_matches_expected = (
+                        abs(duration_ratio_to_expected - 1.0) <= args.duration_tolerance_frac
+                    )
+                    print(f"  -> Known-duration check: fitted/expected="
+                          f"{duration_ratio_to_expected:.2f} "
+                          f"({'within tolerance' if duration_matches_expected else 'outside tolerance'})")
                 if depth > 0.1 or depth < 0.0:
                     print(f"  -> NOTE: depth {depth*1e3:.1f} ppt is not a physically plausible "
                           f"planet transit - likely an eclipsing binary or residual normalization issue.")
@@ -952,7 +1237,7 @@ if __name__ == "__main__":
                     print("  -> Coverage fraction too low, skipping.")
                     passed_all_gates = False
                 elif n_obs < MIN_OBSERVED_TRANSITS:
-                    print(f"  -> Only {n_obs} transits in data, need >= {MIN_OBSERVED_TRANSITS}.")
+                    print(f"  -> Only {n_obs} transits fall inside observing windows; need >= {MIN_OBSERVED_TRANSITS} for the periodic screen.")
                     passed_all_gates = False
                 elif sde < SDE_THRESHOLD:
                     print("  -> SDE below threshold, skipping.")
@@ -966,6 +1251,23 @@ if __name__ == "__main__":
 
                 if passed_all_gates:
                     vet = vet_candidate(lc_search, tls_results)
+                    vet["expected_duration_hours"] = expected_duration_hours
+                    vet["duration_ratio_to_expected"] = duration_ratio_to_expected
+                    vet["duration_matches_expected"] = duration_matches_expected
+                    if duration_matches_expected is False:
+                        vet["passed"] = False
+                        print("  -> Fitted duration disagrees with the supplied known duration; "
+                              "the candidate cannot pass this benchmark.")
+                    variability = compare_transit_with_sinusoids(lc_search, tls_results)
+                    if variability["sinusoid_preferred"] is True:
+                        print(f"  -> VARIABILITY CAUTION: sinusoid at {variability['best_sine_period']:.4f} d "
+                              f"is preferred over the fixed transit box (ΔBIC={variability['bic_improvement']:.1f}); "
+                              "review before prioritizing.")
+                    print(f"  -> Out-of-transit scatter/depth: {variability['oot_scatter_over_depth']:.2f} "
+                          "(diagnostic only)")
+                    if not vet["cadence_resolved"]:
+                        print("  -> Fitted duration is under-resolved by the cadence "
+                              f"({vet['duration_cadences']:.2f} samples; need >=3).")
                     if vet["resolvable"]:
                         print(f"  -> Odd/even diff: {vet['odd_even_diff']:.2f}, "
                               f"Secondary depth: {vet['secondary_depth']*1e3:.2f} ppt")
@@ -976,11 +1278,16 @@ if __name__ == "__main__":
                               "Catalog/literature novelty is not checked.")
                     record_candidate_signal(
                         tic_id, search_pass, period, tls_results.T0, depth, duration, sde,
-                        coverage_frac, n_obs, passed_all_gates, vet=vet,
+                        coverage_frac, n_obs, passed_all_gates, vet=vet, variability=variability,
+                        expected_duration_hours=expected_duration_hours,
+                        duration_ratio_to_expected=duration_ratio_to_expected,
+                        duration_matches_expected=duration_matches_expected,
                     )
-                    if PLOT_ALL:
+                    if PLOT_ALL and vet["passed"]:
                         plot_candidate(lc_search, tls_results, vet, tic_id,
                                         pass_suffix=f"pass{search_pass}" if search_pass > 1 else "")
+                        if search_pass == 1 and event_plot_data is not None:
+                            plot_event_candidates(event_plot_data[0], event_plot_data[1], tic_id)
 
                     if vet["passed"]:
                         # Only mask a signal that passed FULL vetting.
@@ -997,12 +1304,22 @@ if __name__ == "__main__":
                     record_candidate_signal(
                         tic_id, search_pass, period, tls_results.T0, depth, duration, sde,
                         coverage_frac, n_obs, passed_all_gates,
+                        expected_duration_hours=expected_duration_hours,
+                        duration_ratio_to_expected=duration_ratio_to_expected,
+                        duration_matches_expected=duration_matches_expected,
                     )
                     print("  -> Not masking - this result didn't pass the basic gates, so it "
                           "shouldn't get to delete data from the residual search.")
                     break
         finally:
-            if download_succeeded:
-                mark_processed(tic_id)
+            try:
+                if download_succeeded:
+                    mark_processed(tic_id)
+            finally:
+                removed_files, removed_bytes = _cleanup_downloads_for_tic(tic_id)
+                if removed_files:
+                    print(f"  -> Removed {removed_files} cached light-curve file(s) "
+                          f"({removed_bytes / (1024 ** 3):.2f} GiB) for TIC {tic_id}; "
+                          "search logs were kept.", flush=True)
 
     print("\nDone.")
