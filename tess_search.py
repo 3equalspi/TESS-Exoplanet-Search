@@ -731,6 +731,30 @@ def vet_candidate(lc, tls_results):
             cadence_days=cadence_days, duration_days=duration,
         )
 
+        # A positive depth against the global folded baseline is not enough:
+        # smooth stellar variability can make a broad trough look transit-like.
+        # Require the fitted transit core to be distinctly lower than nearby
+        # phase-folded shoulders, outside ingress/egress but close enough to
+        # represent the local continuum.
+        distance_days_2x = _phase_distance(phases_2x, 0.0) * (2.0 * period)
+        core_mask = distance_days_2x <= 0.25 * duration
+        shoulder_mask = (
+            (distance_days_2x >= 0.75 * duration)
+            & (distance_days_2x <= 2.5 * duration)
+            & outside_mask
+        )
+        core_values = flux_2x[core_mask & np.isfinite(flux_2x)]
+        shoulder_values = flux_2x[shoulder_mask & np.isfinite(flux_2x)]
+        if len(core_values) >= 2 and len(shoulder_values) >= 3:
+            local_transit_depth = float(np.median(shoulder_values) - np.median(core_values))
+            local_depth_noise = scatter_out / np.sqrt(len(core_values))
+            local_shape_ok = bool(
+                local_transit_depth >= max(0.25 * depth, 2.0 * local_depth_noise)
+            )
+        else:
+            local_transit_depth = np.nan
+            local_shape_ok = False
+
         if np.any(secondary_mask_2x):
 
             depth_odd = (
@@ -764,6 +788,8 @@ def vet_candidate(lc, tls_results):
         odd_even_diff = np.nan
         odd_even_ok = False
         primary_ok = False
+        local_transit_depth = np.nan
+        local_shape_ok = False
     phase_1x = (
         (time - epoch) / period
     )
@@ -830,6 +856,7 @@ def vet_candidate(lc, tls_results):
         resolvable
         and cadence_resolved
         and primary_ok
+        and local_shape_ok
         and odd_even_ok
         and secondary_ok
     )
@@ -869,6 +896,15 @@ def vet_candidate(lc, tls_results):
             flush=True,
         )
 
+    if np.isfinite(local_transit_depth):
+        print(
+            f"     local core-vs-shoulder depth: {local_transit_depth * 1e3:.3f} ppt "
+            f"({'PASSED' if local_shape_ok else 'FAILED'})",
+            flush=True,
+        )
+    else:
+        print("     local core-vs-shoulder shape: unresolved", flush=True)
+
     print(
         f"     internal transit-shape screen: "
         f"{'PASSED' if passed else 'FAILED'} (novelty not checked)",
@@ -891,6 +927,8 @@ def vet_candidate(lc, tls_results):
         "cadence_resolved": cadence_resolved,
         "primary_depth": depth_even,
         "primary_ok": primary_ok,
+        "local_transit_depth": local_transit_depth,
+        "local_shape_ok": local_shape_ok,
     }
 
 def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
