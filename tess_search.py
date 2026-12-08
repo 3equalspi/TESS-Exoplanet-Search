@@ -5,6 +5,7 @@ import sys
 import glob
 import csv
 import time
+import re
 import shutil
 import signal
 import warnings
