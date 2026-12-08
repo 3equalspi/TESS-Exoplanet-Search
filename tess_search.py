@@ -73,7 +73,7 @@ EVENT_SEARCH_MIN_SNR = 6.0
 EVENT_SEARCH_MAX_CANDIDATES = 250
 MASK_AND_RESEARCH_PASSES = 3
 CACHE_DIR = "tess_lc_cache"
-SAVE_DIR = os.environ.get("TESS_PLOT_DIR", "tess_candidate_plots")
+SAVE_DIR = os.environ.get("TESS_PLOT_DIR", "tess_candidate_plots_v2")
 PLOT_ALL = True
 BLS_TIMEOUT_S = 10 * 60
 TLS_TIMEOUT_S = 40 * 60
@@ -1111,7 +1111,10 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Search TESS light curves for transit-like signals.")
-    parser.add_argument("--tic", type=int, help="Search one TIC ID directly")
+    parser.add_argument(
+        "--tic", nargs="+", metavar="TIC",
+        help="Search one or more TIC IDs directly; separate IDs with spaces or commas",
+    )
     parser.add_argument("--targets-file", help="CSV with tic_id or one TIC ID per line")
     parser.add_argument("--limit", type=int, default=0, help="Maximum targets to process")
     parser.add_argument("--period-max", type=float, default=PERIOD_MAX,
@@ -1135,9 +1138,19 @@ if __name__ == "__main__":
         parser.error("--duration-tolerance-frac must be finite and in [0, 1)")
     if args.tic is not None and args.targets_file:
         parser.error("use either --tic or --targets-file, not both")
-    if args.tic is not None and args.tic <= 0:
-        parser.error("--tic must be a positive integer")
-    selected_targets = ([args.tic] if args.tic is not None else
+    direct_targets = []
+    if args.tic is not None:
+        for group in args.tic:
+            for value in group.split(","):
+                value = value.strip()
+                match = re.fullmatch(r"(?:TIC)?(\d+)", value, flags=re.IGNORECASE)
+                if not match or int(match.group(1)) <= 0:
+                    parser.error(f"invalid TIC ID: {value!r}; use positive integers")
+                direct_targets.append(int(match.group(1)))
+        direct_targets = list(dict.fromkeys(direct_targets))
+        if not direct_targets:
+            parser.error("--tic requires at least one TIC ID")
+    selected_targets = (direct_targets if args.tic is not None else
                         load_targets_file(args.targets_file) if args.targets_file else TARGET_LIST)
     if args.limit > 0:
         selected_targets = selected_targets[:args.limit]
