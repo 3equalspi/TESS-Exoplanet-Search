@@ -10,6 +10,7 @@ import shutil
 import signal
 import warnings
 from contextlib import contextmanager
+from types import SimpleNamespace
 import numpy as np
 import matplotlib
 
@@ -57,6 +58,7 @@ TRANSIT_DEPTH_MIN = 0.0001
 FLATTEN_WINDOW_DAYS = 5.0
 MAX_POINTS = 200_000
 MIN_OBSERVED_TRANSITS = 3
+MIN_DURATION_CADENCES = 6.0
 MIN_TRANSIT_COVERAGE_FRAC = 0.2
 SHORT_LONG_SPLIT_DAYS = 3.0
 SHORT_REGIME_DURATIONS = np.linspace(0.02, 0.3, 8)
@@ -345,6 +347,75 @@ def run_tls(lc, period_min=PERIOD_MIN, period_max=PERIOD_MAX):
     )
     return results
 
+
+def refit_short_tls_duration(lc, tls_results, expected_duration_hours=None):
+    """Refit a short TLS duration at its period over a broader BLS duration grid.
+
+    TLS can select a cadence-scale feature even when a longer, coherent transit
+    is present. This fixed-period BLS refit searches transit phase and duration
+    again; callers still run the full vetter on its result before accepting it.
+    """
+    from astropy.timeseries import BoxLeastSquares
+
+    period = float(tls_results.period)
+    time = np.asarray(lc.time.value, dtype=float)
+    flux = np.asarray(lc.flux.value, dtype=float)
+    flux_err = np.asarray(lc.flux_err.value, dtype=float)
+    good = np.isfinite(time) & np.isfinite(flux)
+    time, flux, flux_err = time[good], flux[good], flux_err[good]
+    if len(time) < 100 or not np.isfinite(period) or period <= 0:
+        return None
+
+    cadence = float(np.nanmedian(np.diff(np.sort(time))))
+    if not np.isfinite(cadence) or cadence <= 0:
+        return None
+    min_duration = max(MIN_DURATION_CADENCES * cadence, 0.1 / 24.0)
+    max_duration = min(0.25 * period, 12.0 / 24.0)
+    if max_duration <= min_duration:
+        return None
+
+    durations = np.geomspace(min_duration, max_duration, 48)
+    durations = np.append(durations, float(tls_results.duration))
+    if expected_duration_hours is not None and np.isfinite(expected_duration_hours):
+        durations = np.append(durations, expected_duration_hours / 24.0)
+    durations = np.unique(durations[(durations >= min_duration) & (durations <= max_duration)])
+    if not len(durations):
+        return None
+
+    valid_err = np.isfinite(flux_err) & (flux_err > 0)
+    dy = flux_err if np.all(valid_err) else None
+    model = BoxLeastSquares(time, flux, dy=dy)
+    result = model.power(np.asarray([period]), durations, objective="snr", oversample=10)
+    power = np.asarray(result.power, dtype=float).reshape(-1)
+    if not len(power) or not np.isfinite(power).any():
+        return None
+    best = int(np.nanargmax(power))
+
+    def result_value(name, fallback=None):
+        values = np.asarray(getattr(result, name, fallback), dtype=float).reshape(-1)
+        return float(values[min(best, len(values) - 1)]) if len(values) else fallback
+
+    fitted_duration = result_value("duration")
+    fitted_depth = result_value("depth")
+    fitted_epoch = result_value("transit_time")
+    fitted_period = result_value("period", period)
+    if (not all(np.isfinite(v) for v in (fitted_duration, fitted_depth, fitted_epoch, fitted_period))
+            or fitted_depth <= 0):
+        return None
+
+    # Astropy reports the transit phase modulo the period. Put it on the cycle
+    # nearest the TLS epoch so plots and later event masks use absolute BTJD.
+    fitted_epoch += round((float(tls_results.T0) - fitted_epoch) / fitted_period) * fitted_period
+
+    refined = SimpleNamespace(
+        period=fitted_period,
+        T0=fitted_epoch,
+        duration=fitted_duration,
+        depth=1.0 - fitted_depth,
+        SDE=float(tls_results.SDE),
+    )
+    return refined, float(power[best])
+
 def compare_transit_with_sinusoids(lc, tls_results):
     """Compare a fixed-ephemeris box model with sinusoids at P, P/2 and 2P.
 
@@ -572,10 +643,12 @@ def vet_candidate(lc, tls_results):
     duration = float(tls_results.duration)
     depth = 1.0 - float(tls_results.depth)
     cadence_days = float(np.nanmedian(np.diff(np.asarray(lc.time.value, dtype=float))))
-    # Require at least three samples across the fitted event. Two samples can
-    # make an unresolved, one-cadence dip look like a precise transit duration.
+    # A handful of samples is not enough to distinguish a transit from a
+    # cadence-scale glitch or smooth variation.
     duration_cadences = duration / cadence_days if cadence_days > 0 else 0.0
-    cadence_resolved = bool(np.isfinite(duration_cadences) and duration_cadences >= 3.0)
+    cadence_resolved = bool(
+        np.isfinite(duration_cadences) and duration_cadences >= MIN_DURATION_CADENCES
+    )
 
     if (
         not np.isfinite(period)
@@ -629,7 +702,7 @@ def vet_candidate(lc, tls_results):
     )
     print(
         f"     fitted duration spans {duration_cadences:.2f} cadences "
-        "(need >=3.00 for a resolved duration)", flush=True,
+        f"(need >={MIN_DURATION_CADENCES:.0f} for a resolved duration)", flush=True,
     )
     time = np.asarray(
         lc.time.value,
@@ -1038,7 +1111,8 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
     os.makedirs(CACHE_DIR, exist_ok=True)
     fields = ["tic_id", "search_pass", "period_days", "epoch_btjd", "depth",
               "duration_days", "sde", "coverage_fraction", "observed_transits",
-              "duration_cadences", "cadence_resolved",
+              "duration_cadences", "cadence_resolved", "tls_initial_duration_hours",
+              "duration_refit_used", "duration_refit_snr",
               "expected_duration_hours", "duration_ratio_to_expected",
               "duration_matches_expected",
               "basic_gates_passed", "initial_vet_passed", "initial_vet_resolvable",
@@ -1086,6 +1160,9 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
         "coverage_fraction": float(coverage_frac), "observed_transits": int(n_obs),
         "duration_cadences": vet.get("duration_cadences", "") if vet else "",
         "cadence_resolved": vet.get("cadence_resolved", "") if vet else "",
+        "tls_initial_duration_hours": vet.get("tls_initial_duration_hours", "") if vet else "",
+        "duration_refit_used": vet.get("duration_refit_used", "") if vet else "",
+        "duration_refit_snr": vet.get("duration_refit_snr", "") if vet else "",
         "expected_duration_hours": expected_duration_hours if expected_duration_hours is not None else "",
         "duration_ratio_to_expected": duration_ratio_to_expected if duration_ratio_to_expected is not None else "",
         "duration_matches_expected": duration_matches_expected if duration_matches_expected is not None else "",
@@ -1266,12 +1343,62 @@ if __name__ == "__main__":
                 depth = 1.0 - tls_results.depth
                 duration = tls_results.duration
                 sde = tls_results.SDE
+                tls_initial_duration_hours = float(duration) * 24.0
+                duration_refit_used = False
+                duration_refit_snr = np.nan
+                expected_duration_hours = args.expected_duration_hours
+                cadence = float(np.nanmedian(np.diff(np.asarray(lc_search.time.value, dtype=float))))
+                initial_duration_cadences = duration / cadence if cadence > 0 else 0.0
+                if initial_duration_cadences < MIN_DURATION_CADENCES:
+                    print(
+                        f"  -> TLS duration is short ({initial_duration_cadences:.2f} cadences); "
+                        "trying a fixed-period BLS refit over longer durations...", flush=True,
+                    )
+                    try:
+                        with time_limit(CLEAN_STEP_TIMEOUT_S, "duration refit"):
+                            refit = refit_short_tls_duration(
+                                lc_search, tls_results,
+                                expected_duration_hours=expected_duration_hours,
+                            )
+                    except Exception as exc:
+                        refit = None
+                        print(f"  -> Duration refit unavailable: {type(exc).__name__}: {exc}", flush=True)
+                    if refit is not None:
+                        refit_results, duration_refit_snr = refit
+                        refit_cadences = refit_results.duration / cadence if cadence > 0 else 0.0
+                        refit_depth = 1.0 - refit_results.depth
+                        depth_ratio = refit_depth / max(depth, 1e-12)
+                        # Do not accept a refit that merely lands on the
+                        # minimum-duration search boundary; that is still an
+                        # unresolved narrow feature, not evidence for a wider
+                        # transit.
+                        if (refit_cadences >= 1.15 * MIN_DURATION_CADENCES
+                                and refit_results.duration >= 1.25 * duration
+                                and 0.5 <= depth_ratio <= 2.0
+                                and duration_refit_snr >= 5.0):
+                            print(
+                                f"  -> BLS duration refit accepted for vetting: "
+                                f"{duration*24:.2f} h -> {refit_results.duration*24:.2f} h "
+                                f"({refit_cadences:.1f} cadences; SNR={duration_refit_snr:.1f})",
+                                flush=True,
+                            )
+                            tls_results = refit_results
+                            period = tls_results.period
+                            depth = refit_depth
+                            duration = tls_results.duration
+                            duration_refit_used = True
+                        else:
+                            print(
+                                f"  -> No reliable wider-duration fit found "
+                                f"({refit_results.duration*24:.2f} h, "
+                                f"{refit_cadences:.1f} cadences, SNR={duration_refit_snr:.1f}); "
+                                "keeping the TLS fit for vetting.", flush=True,
+                            )
 
                 coverage_frac, n_obs = transit_coverage(lc_search, tls_results)
                 print(f"  -> Period: {period:.4f} d, SDE={sde:.2f}, Depth={depth*1e3:.2f} ppt, "
                       f"Duration={duration*24:.2f} h")
                 print(f"  -> Transits with data: {n_obs} ({coverage_frac*100:.1f}%)")
-                expected_duration_hours = args.expected_duration_hours
                 duration_ratio_to_expected = None
                 duration_matches_expected = None
                 if expected_duration_hours is not None:
@@ -1305,6 +1432,9 @@ if __name__ == "__main__":
 
                 if passed_all_gates:
                     vet = vet_candidate(lc_search, tls_results)
+                    vet["tls_initial_duration_hours"] = tls_initial_duration_hours
+                    vet["duration_refit_used"] = duration_refit_used
+                    vet["duration_refit_snr"] = duration_refit_snr
                     vet["expected_duration_hours"] = expected_duration_hours
                     vet["duration_ratio_to_expected"] = duration_ratio_to_expected
                     vet["duration_matches_expected"] = duration_matches_expected
@@ -1321,7 +1451,8 @@ if __name__ == "__main__":
                           "(diagnostic only)")
                     if not vet["cadence_resolved"]:
                         print("  -> Fitted duration is under-resolved by the cadence "
-                              f"({vet['duration_cadences']:.2f} samples; need >=3).")
+                              f"({vet['duration_cadences']:.2f} samples; need >="
+                              f"{MIN_DURATION_CADENCES:.0f}).")
                     if vet["resolvable"]:
                         print(f"  -> Odd/even diff: {vet['odd_even_diff']:.2f}, "
                               f"Secondary depth: {vet['secondary_depth']*1e3:.2f} ppt")
