@@ -1144,6 +1144,8 @@ if __name__ == "__main__":
         for group in args.tic:
             for value in group.split(","):
                 value = value.strip()
+                if not value:
+                    continue
                 match = re.fullmatch(r"(?:TIC)?(\d+)", value, flags=re.IGNORECASE)
                 if not match or int(match.group(1)) <= 0:
                     parser.error(f"invalid TIC ID: {value!r}; use positive integers")
