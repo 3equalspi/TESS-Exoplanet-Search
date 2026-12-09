@@ -461,6 +461,56 @@ def compare_transit_with_sinusoids(lc, tls_results):
             "oot_scatter_over_depth": float(oot_scatter / depth)}
 
 
+def compare_folded_box_with_smooth(lc, tls_results, n_bins=120):
+    """Compare a box-shaped transit against a smooth periodic folded profile.
+
+    The cadence-level sine diagnostic can miss coherent-looking broad waves
+    when sectors are separated by long gaps. Comparing robust phase-bin
+    medians tests the morphology shown in the folded candidate plot directly.
+    Positive delta-BIC favors the smooth model.
+    """
+    t = np.asarray(lc.time.value, dtype=float)
+    y = np.asarray(lc.flux.value, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(y)
+    t, y = t[valid], y[valid]
+    period = float(tls_results.period)
+    duration = float(tls_results.duration)
+    epoch = float(tls_results.T0)
+    empty = {"folded_smooth_preferred": None,
+             "folded_smooth_bic_improvement": np.nan,
+             "folded_shape_bins": 0}
+    if len(t) < 100 or not np.isfinite(period) or period <= 0 or duration <= 0:
+        return empty
+
+    phase = ((t - epoch + 0.5 * period) % period) / period - 0.5
+    phase_bins, flux_bins = _phase_bin_numpy(phase, y, n_bins)
+    n = len(phase_bins)
+    in_transit = np.abs(phase_bins) <= 0.5 * duration / period
+    if n < 25 or in_transit.sum() < 2 or (~in_transit).sum() < 15:
+        return {**empty, "folded_shape_bins": int(n)}
+
+    box_design = np.column_stack((np.ones(n), -in_transit.astype(float)))
+    box_coef, *_ = np.linalg.lstsq(box_design, flux_bins, rcond=None)
+    box_residual = flux_bins - box_design @ box_coef
+    rss_box = max(float(np.sum(box_residual ** 2)), 1e-30)
+
+    columns = [np.ones(n)]
+    for harmonic in (1, 2, 3):
+        angle = 2.0 * np.pi * harmonic * phase_bins
+        columns.extend((np.sin(angle), np.cos(angle)))
+    smooth_design = np.column_stack(columns)
+    smooth_coef, *_ = np.linalg.lstsq(smooth_design, flux_bins, rcond=None)
+    smooth_residual = flux_bins - smooth_design @ smooth_coef
+    rss_smooth = max(float(np.sum(smooth_residual ** 2)), 1e-30)
+
+    bic_box = n * np.log(rss_box / n) + 2 * np.log(n)
+    bic_smooth = n * np.log(rss_smooth / n) + smooth_design.shape[1] * np.log(n)
+    improvement = float(bic_box - bic_smooth)
+    return {"folded_smooth_preferred": bool(improvement > 10.0),
+            "folded_smooth_bic_improvement": improvement,
+            "folded_shape_bins": int(n)}
+
+
 EVENT_LOG = os.path.join(CACHE_DIR, "event_candidates.csv")
 
 
@@ -1106,7 +1156,7 @@ def mark_processed(tic_id):
 def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration, sde,
                            coverage_frac, n_obs, basic_gates_passed, vet=None, variability=None,
                            expected_duration_hours=None, duration_ratio_to_expected=None,
-                           duration_matches_expected=None):
+                           duration_matches_expected=None, folded_shape=None):
     """Persist TLS detections for follow-up review, including signals failing basic gates."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     fields = ["tic_id", "search_pass", "period_days", "epoch_btjd", "depth",
@@ -1118,7 +1168,9 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
               "basic_gates_passed", "initial_vet_passed", "initial_vet_resolvable",
               "internal_transit_shape_passed", "novelty_status", "planet_status",
               "odd_even_diff", "secondary_depth", "sinusoid_preferred",
-              "best_sine_period", "sinusoid_bic_improvement", "oot_scatter_over_depth"]
+              "best_sine_period", "sinusoid_bic_improvement", "oot_scatter_over_depth",
+              "folded_smooth_preferred", "folded_smooth_bic_improvement",
+              "folded_shape_bins"]
     # Extend older candidate logs without discarding rows or misaligning CSV columns.
     if os.path.exists(CANDIDATE_LOG):
         try:
@@ -1178,6 +1230,9 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
         "best_sine_period": variability.get("best_sine_period", "") if variability else "",
         "sinusoid_bic_improvement": variability.get("bic_improvement", "") if variability else "",
         "oot_scatter_over_depth": variability.get("oot_scatter_over_depth", "") if variability else "",
+        "folded_smooth_preferred": folded_shape.get("folded_smooth_preferred", "") if folded_shape else "",
+        "folded_smooth_bic_improvement": folded_shape.get("folded_smooth_bic_improvement", "") if folded_shape else "",
+        "folded_shape_bins": folded_shape.get("folded_shape_bins", "") if folded_shape else "",
     }
     header = not os.path.exists(CANDIDATE_LOG) or os.path.getsize(CANDIDATE_LOG) == 0
     with open(CANDIDATE_LOG, "a", newline="") as output:
@@ -1443,6 +1498,14 @@ if __name__ == "__main__":
                         print("  -> Fitted duration disagrees with the supplied known duration; "
                               "the candidate cannot pass this benchmark.")
                     variability = compare_transit_with_sinusoids(lc_search, tls_results)
+                    folded_shape = compare_folded_box_with_smooth(lc_search, tls_results)
+                    if folded_shape["folded_smooth_preferred"] is True:
+                        vet["passed"] = False
+                        print(
+                            "  -> Folded-shape check FAILED: a smooth periodic model fits "
+                            f"better than a transit box (ΔBIC={folded_shape['folded_smooth_bic_improvement']:.1f}); "
+                            "the signal is treated as variability for now.", flush=True,
+                        )
                     if variability["sinusoid_preferred"] is True:
                         print(f"  -> VARIABILITY CAUTION: sinusoid at {variability['best_sine_period']:.4f} d "
                               f"is preferred over the fixed transit box (ΔBIC={variability['bic_improvement']:.1f}); "
@@ -1467,6 +1530,7 @@ if __name__ == "__main__":
                         expected_duration_hours=expected_duration_hours,
                         duration_ratio_to_expected=duration_ratio_to_expected,
                         duration_matches_expected=duration_matches_expected,
+                        folded_shape=folded_shape,
                     )
                     if PLOT_ALL and vet["passed"]:
                         plot_candidate(lc_search, tls_results, vet, tic_id,
