@@ -2,5 +2,6 @@ venv/
 tess_lc_cache/
 tess_verify_cache/
 catalog_cache/
+tess_vetting_results/
 __pycache__/
 *.pyc
