@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import argparse
 import os
 import sys
@@ -14,14 +14,14 @@ from types import SimpleNamespace
 import numpy as np
 import matplotlib
 
-# TLS uses multiprocessing. Avoid inheriting a GUI toolkit (for example Tk)
-# into worker processes when plotting is enabled or the user's backend is GUI.
+
+
 matplotlib.use("Agg", force=True)
 import matplotlib.pyplot as plt
 import lightkurve as lk
 
-# Spawn workers rather than forking a process that has imported plotting/UI
-# libraries. TLS reads this setting when it creates its worker pool.
+
+
 os.environ.setdefault("TLS_MP_START_METHOD", "spawn")
 from transitleastsquares import transitleastsquares
 from vetting import primary_transit_passes
@@ -34,7 +34,7 @@ class StepTimeout(Exception):
 
 @contextmanager
 def time_limit(seconds, label="step"):
-    # SIGALRM is unavailable on Windows; continue without a hard timeout there.
+    
     if not hasattr(signal, "SIGALRM"):
         yield
         return
@@ -49,7 +49,7 @@ def time_limit(seconds, label="step"):
         signal.signal(signal.SIGALRM, old_handler)
 
 
-#Settings
+
 SDE_THRESHOLD = 7.0
 PERIOD_MIN = 0.5
 PERIOD_MAX = 100.0
@@ -63,7 +63,7 @@ MIN_TRANSIT_COVERAGE_FRAC = 0.2
 SHORT_LONG_SPLIT_DAYS = 3.0
 SHORT_REGIME_DURATIONS = np.linspace(0.02, 0.3, 8)
 LONG_REGIME_DURATIONS = np.linspace(0.1, 0.8, 8)
-# Avoid an unnecessary coarse second bin before TLS.
+
 TLS_MAX_POINTS = MAX_POINTS
 TLS_OVERSAMPLING_FACTOR = 1
 QUALITY_BITMASK = "hard"
@@ -85,9 +85,9 @@ warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-# -----------------------------------------------------------------
-# Your target list
-# -----------------------------------------------------------------
+
+
+
 TARGET_LIST = [
     25117273,
     30537037,
@@ -114,9 +114,9 @@ TARGET_LIST = [
     177082055
 ]
 
-# -----------------------------------------------------------------
-# Functions
-# -----------------------------------------------------------------
+
+
+
 def _purge_cache_for_tic(tic_id):
     pattern = os.path.join(CACHE_DIR, "**", f"*{int(tic_id):016d}*")
     removed = 0
@@ -177,8 +177,8 @@ def get_stitched_lc(tic_id):
             search = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="SPOC")
             source = "SPOC"
             if len(search) == 0:
-                # QLP FFI light curves cover many more stars than the SPOC
-                # short-cadence target list and power the expanded target pool.
+                
+                
                 stage = "MAST QLP catalog search"
                 search = lk.search_lightcurve(f"TIC {tic_id}", mission="TESS", author="QLP")
                 source = "QLP"
@@ -217,7 +217,7 @@ def get_stitched_lc(tic_id):
                 lc = lc_coll.stitch()
             print(f"     stitched: {len(lc)} points ({time.time()-t_step:.1f}s)", flush=True)
             if len(lc.time) > MAX_POINTS:
-                factor = -(-len(lc.time) // MAX_POINTS)  # ceiling division
+                factor = -(-len(lc.time) // MAX_POINTS)  
                 t_step = time.time()
                 with time_limit(CLEAN_STEP_TIMEOUT_S, "pre-bin"):
                     lc = lc.bin(binsize=factor)
@@ -229,8 +229,8 @@ def get_stitched_lc(tic_id):
                 lc = lc.remove_nans().remove_outliers(sigma_lower=15, sigma_upper=5)
             print(f"     cleaned (pass 1): {len(lc)} points ({time.time()-t_step:.1f}s)", flush=True)
 
-            # Preserve a pre-flattened normalized copy for isolated-event
-            # searches; aggressive flattening can attenuate long single dips.
+            
+            
             lc_events = lc.copy().normalize()
 
             t_step = time.time()
@@ -301,7 +301,7 @@ def get_stitched_lc(tic_id):
                 print(f"  -> Cached file for TIC {tic_id} looks corrupted (likely an "
                       f"interrupted download from a previous Ctrl-C). Removed {n} file(s) "
                       f"from the cache, retrying immediately...", flush=True)
-                continue  # no backoff needed, this is a local fix, not a server issue
+                continue  
 
             if attempt < DOWNLOAD_MAX_ATTEMPTS and _looks_transient(msg):
                 wait = DOWNLOAD_RETRY_BACKOFF[min(attempt - 1, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
@@ -318,7 +318,7 @@ TLS_USE_DY = False
 
 def run_tls(lc, period_min=PERIOD_MIN, period_max=PERIOD_MAX):
     if len(lc.time) > TLS_MAX_POINTS:
-        factor = -(-len(lc.time) // TLS_MAX_POINTS)  # ceiling division
+        factor = -(-len(lc.time) // TLS_MAX_POINTS)  
         print(f"  -> Light curve has {len(lc.time)} points; binning by {factor} "
               f"for TLS (cap={TLS_MAX_POINTS}) to keep runtime reasonable...", flush=True)
         lc = lc.bin(binsize=factor)
@@ -403,8 +403,8 @@ def refit_short_tls_duration(lc, tls_results, expected_duration_hours=None):
             or fitted_depth <= 0):
         return None
 
-    # Astropy reports the transit phase modulo the period. Put it on the cycle
-    # nearest the TLS epoch so plots and later event masks use absolute BTJD.
+    
+    
     fitted_epoch += round((float(tls_results.T0) - fitted_epoch) / fitted_period) * fitted_period
 
     refined = SimpleNamespace(
@@ -452,7 +452,7 @@ def compare_transit_with_sinusoids(lc, tls_results):
         if best is None or bic < best[0]:
             best = (bic, sine_period)
     bic_box = len(t) * np.log(rss_box / len(t)) + 2 * np.log(len(t))
-    bic_improvement = float(bic_box - best[0])  # positive favors sine model
+    bic_improvement = float(bic_box - best[0])  
     median_out = float(np.median(y[~in_transit]))
     oot_scatter = 1.4826 * float(np.median(np.abs(y[~in_transit] - median_out)))
     depth = max(float(np.median(y[~in_transit]) - np.median(y[in_transit])), 1e-12)
@@ -616,7 +616,7 @@ def plot_event_candidates(lc, events, tic_id):
     print(f"  -> Event-search plot saved to {path}")
 
 
-MASK_MARGIN_FACTOR = 0.75  # mask +/- this many transit durations around each predicted center
+MASK_MARGIN_FACTOR = 0.75  
 
 def mask_transits(lc, period, epoch, duration, margin_factor=MASK_MARGIN_FACTOR):
     t = lc.time.value
@@ -693,8 +693,8 @@ def vet_candidate(lc, tls_results):
     duration = float(tls_results.duration)
     depth = 1.0 - float(tls_results.depth)
     cadence_days = float(np.nanmedian(np.diff(np.asarray(lc.time.value, dtype=float))))
-    # A handful of samples is not enough to distinguish a transit from a
-    # cadence-scale glitch or smooth variation.
+    
+    
     duration_cadences = duration / cadence_days if cadence_days > 0 else 0.0
     cadence_resolved = bool(
         np.isfinite(duration_cadences) and duration_cadences >= MIN_DURATION_CADENCES
@@ -845,8 +845,8 @@ def vet_candidate(lc, tls_results):
             median_out
             - np.median(flux_2x[primary_mask])
         )
-        # Flat/noise-only folds fail even if odd/even and secondary checks are
-        # trivially consistent. Compare primary depth with TLS and local scatter.
+        
+        
         scatter_out = 1.4826 * np.median(np.abs(flux_2x[outside_mask] - median_out))
         n_primary_bins = int(np.sum(primary_mask))
         primary_ok = primary_transit_passes(
@@ -855,11 +855,11 @@ def vet_candidate(lc, tls_results):
             cadence_days=cadence_days, duration_days=duration,
         )
 
-        # A positive depth against the global folded baseline is not enough:
-        # smooth stellar variability can make a broad trough look transit-like.
-        # Require the fitted transit core to be distinctly lower than nearby
-        # phase-folded shoulders, outside ingress/egress but close enough to
-        # represent the local continuum.
+        
+        
+        
+        
+        
         distance_days_2x = _phase_distance(phases_2x, 0.0) * (2.0 * period)
         core_mask = distance_days_2x <= 0.25 * duration
         shoulder_mask = (
@@ -1066,8 +1066,8 @@ def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
     cadence = float(vet.get("cadence_days", np.nan))
     transit_times = np.arange(epoch, t[-1] + period, period)
     transit_times = transit_times[(transit_times >= t[0]) & (transit_times <= t[-1])]
-    # Mark only predicted transits with nearby observations; drawing thousands
-    # of unobserved epochs across sector gaps turns the time series solid red.
+    
+    
     sorted_t = np.sort(np.asarray(t, dtype=float))
     tolerance = max(duration / 2 + (cadence if np.isfinite(cadence) else 0.0), 0.0)
     for tt in transit_times:
@@ -1082,8 +1082,8 @@ def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
     axes[0].set_title(f"TIC {tic_id}{title_suffix}: P={period:.3f} d  Depth={vet['depth']*1e3:.2f} ppt")
     phase = ((np.asarray(t, dtype=float) - epoch + period / 2) % period) / period - 0.5
     flux = np.asarray(y, dtype=float)
-    # Keep enough context to see an unexpectedly short fit against the full
-    # transit shape; scale the binned view to the displayed window.
+    
+    
     window_half_phase = max(2 * duration / period, 0.06)
     in_view = np.abs(phase) <= window_half_phase
     axes[1].scatter(phase[in_view], flux[in_view], c='k', alpha=0.35, s=5,
@@ -1118,9 +1118,9 @@ def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
     plt.close(fig)
     print(f"  -> Plot saved to {fname}")
 
-# -----------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------
+
+
+
 def load_targets_file(path):
     """Read a selector CSV with tic_id or a plain one-TIC-per-line list."""
     with open(path, newline="", encoding="utf-8-sig") as f:
@@ -1171,7 +1171,7 @@ def record_candidate_signal(tic_id, search_pass, period, epoch, depth, duration,
               "best_sine_period", "sinusoid_bic_improvement", "oot_scatter_over_depth",
               "folded_smooth_preferred", "folded_smooth_bic_improvement",
               "folded_shape_bins"]
-    # Extend older candidate logs without discarding rows or misaligning CSV columns.
+    
     if os.path.exists(CANDIDATE_LOG):
         try:
             with open(CANDIDATE_LOG, newline="", encoding="utf-8-sig") as existing:
@@ -1290,8 +1290,8 @@ if __name__ == "__main__":
     if args.limit > 0:
         selected_targets = selected_targets[:args.limit]
     processed = load_processed()
-    # An explicit single-TIC request is an intentional rerun even if it is in
-    # the batch ledger; batch target lists continue to skip processed TICs.
+    
+    
     remaining = selected_targets if args.tic is not None else [t for t in selected_targets if str(t) not in processed]
     print(f"Searching {len(selected_targets)} stars "
           f"({len(processed)} already done in a previous run, {len(remaining)} remaining).\n")
@@ -1423,10 +1423,10 @@ if __name__ == "__main__":
                         refit_cadences = refit_results.duration / cadence if cadence > 0 else 0.0
                         refit_depth = 1.0 - refit_results.depth
                         depth_ratio = refit_depth / max(depth, 1e-12)
-                        # Do not accept a refit that merely lands on the
-                        # minimum-duration search boundary; that is still an
-                        # unresolved narrow feature, not evidence for a wider
-                        # transit.
+                        
+                        
+                        
+                        
                         if (refit_cadences >= 1.15 * MIN_DURATION_CADENCES
                                 and refit_results.duration >= 1.25 * duration
                                 and 0.5 <= depth_ratio <= 2.0
@@ -1539,13 +1539,13 @@ if __name__ == "__main__":
                             plot_event_candidates(event_plot_data[0], event_plot_data[1], tic_id)
 
                     if vet["passed"]:
-                        # Only mask a signal that passed FULL vetting.
+                        
                         if search_pass < MASK_AND_RESEARCH_PASSES:
                             lc_search = mask_transits(lc_search, period, tls_results.T0, duration)
                             if len(lc_search.time) < 100:
                                 print("  -> Too few points left after masking - stopping here.")
                                 break
-                        # If this is the last pass, nothing left to mask.
+                        
                     else:
                         print("  -> Vetting failed; not masking and stopping search passes.")
                         break

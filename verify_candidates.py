@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import os
 import re
 import signal
@@ -13,7 +13,7 @@ warnings.filterwarnings("ignore", category=lk.LightkurveWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-CACHE_DIR = "tess_verify_cache"   # change to "tess_lc_cache" if you already have downloads
+CACHE_DIR = "tess_verify_cache"   
 SAVE_DIR = "tess_verify_plots"
 os.makedirs(CACHE_DIR, exist_ok=True)
 os.makedirs(SAVE_DIR, exist_ok=True)
@@ -166,7 +166,7 @@ def validate_one_period(tic_id, label, period, duration_hours, lc_coll=None):
     print(f"Determined epoch T0={epoch:.4f} (refined period={refined_period:.5f}d, "
           f"input was {period:.5f}d)")
 
-    # Use the refined period for all subsequent folding/sector checks
+    
     period = refined_period
     duration = duration_hours / 24
 

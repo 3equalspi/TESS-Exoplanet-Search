@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import argparse
 import csv
 import hashlib
@@ -203,8 +203,8 @@ def load_qlp_target_catalog(session, sectors):
             print(f"  -> QLP target list for Sector {sector} is not published at the expected URL (404); skipping that sector.")
             continue
         available_sectors.append(sector)
-        # QLP's published sector target lists are headerless TIC, RA, Dec CSVs;
-        # also accept a headered variant in case the archive format changes.
+        
+        
         frame = pd.read_csv(path, comment="#", header=None)
         first_row = [str(value).strip().lower() for value in frame.iloc[0].tolist()] if not frame.empty else []
         has_header = any("tic" in value for value in first_row) and any("ra" in value for value in first_row)
@@ -248,8 +248,8 @@ def select_qlp_candidates(targets, excluded_tics, seen_tics, limit=0, min_sector
     result = result[~result["tic_id"].isin(excluded)]
     if "sector_count" in result:
         result = result[result["sector_count"] >= min_sectors]
-        # TIC IDs are labels, not a scientific priority. Hash within each
-        # coverage tier to avoid every batch being the numerically smallest IDs.
+        
+        
         result["_stable_order"] = result["tic_id"].map(
             lambda tic: hashlib.sha256(str(tic).encode("ascii")).hexdigest()
         )
@@ -291,7 +291,7 @@ def coordinate_matched_tics(targets, catalogs, radius_arcsec=10.0):
                 matched.update(targets.iloc[valid_idx[np.unique(target_idx)]]["tic_id"].astype(str))
         return matched
     except ImportError:
-        # A one-shot iterator cannot be replayed by the small-catalog fallback.
+        
         if iter(catalogs) is catalogs:
             raise RuntimeError("Coordinate screening requires Astropy for streamed catalogs; install the project dependencies")
         if sum(len(frame) for frame in catalogs if frame is not None) > 100_000:

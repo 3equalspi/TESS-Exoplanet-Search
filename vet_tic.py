@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 Vet any TIC, including faint stars that have no SPOC/QLP light curve.
 
@@ -41,7 +41,7 @@ PIXEL_ARCSEC = 21.0
 QUALITY_BITMASK = "hard"
 
 
-# ------------------------------------------------------------ neighbours
+
 def _f(s):
     try:
         return float(s)
@@ -67,7 +67,7 @@ def neighbor_report(rows, tic, ap_radius_px):
         if r.get("TIC ID") == str(tic):
             continue
         key = (r.get("RA"), r.get("Dec"))
-        if key in seen:      # ExoFOP lists some stars twice under merged TIC IDs
+        if key in seen:      
             continue
         seen.add(key)
         sep, tm = _f(r.get("Separation (arcsec)")), _f(r.get("TESS Mag"))

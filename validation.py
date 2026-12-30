@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import os
 import sys
 import glob
@@ -195,7 +195,7 @@ def get_stitched_lc(tic_id):
                 print(f"  -> Cached file for TIC {tic_id} looks corrupted (likely an "
                       f"interrupted download from a previous Ctrl-C). Removed {n} file(s) "
                       f"from the cache, retrying immediately...", flush=True)
-                continue  # no backoff needed, this is a local fix, not a server issue
+                continue  
 
             if attempt < DOWNLOAD_MAX_ATTEMPTS and _looks_transient(msg):
                 wait = DOWNLOAD_RETRY_BACKOFF[min(attempt - 1, len(DOWNLOAD_RETRY_BACKOFF) - 1)]
@@ -237,7 +237,7 @@ TLS_USE_DY = False
 
 def run_tls(lc, period_min=PERIOD_MIN, period_max=PERIOD_MAX):
     if len(lc.time) > TLS_MAX_POINTS:
-        factor = -(-len(lc.time) // TLS_MAX_POINTS)  # ceiling division
+        factor = -(-len(lc.time) // TLS_MAX_POINTS)  
         print(f"  -> Light curve has {len(lc.time)} points; binning by {factor} "
               f"for TLS (cap={TLS_MAX_POINTS}) to keep runtime reasonable...", flush=True)
         lc = bin_points(lc, factor)
@@ -531,20 +531,20 @@ if __name__ == "__main__":
 
     for i, tic_id in enumerate(remaining):
         if i > 0:
-            time.sleep(3)  # be a little polite to MAST between targets
+            time.sleep(3)  
         print(f"\n{'='*60}")
         print(f"Processing TIC {tic_id}...")
 
         try:
-            lc = get_stitched_lc(tic_id)  # handles its own per-step timeouts/retries internally
+            lc = get_stitched_lc(tic_id)  
 
             if lc is None or len(lc.time) < 100:
                 print("  -> Skipped")
                 continue
 
             if len(lc.time) > MAX_POINTS:
-                # Defensive fallback - get_stitched_lc already caps to MAX_POINTS
-                # before flatten() internally, so this shouldn't normally fire.
+                
+                
                 factor = -(-len(lc.time) // MAX_POINTS)
                 print(f"  -> Binning by {factor}")
                 lc = bin_points(lc, factor)

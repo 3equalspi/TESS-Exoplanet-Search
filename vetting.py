@@ -11,8 +11,8 @@ def primary_transit_passes(measured_depth, fitted_depth, out_of_transit_scatter,
         return False
     if fitted_depth <= 0 or duration_days <= 0 or n_primary_bins < 1:
         return False
-    # A fitted duration shorter than six samples is too sensitive to cadence
-    # phase to support a reliable shape measurement.
+    
+    
     if duration_days < 6.0 * cadence_days or measured_depth <= 0:
         return False
     depth_sigma = max(out_of_transit_scatter, 0.0) / math.sqrt(n_primary_bins)

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import os
 import warnings
 import numpy as np
@@ -131,7 +131,7 @@ def evaluate_template(
         (time - epoch) / period
     )
 
-    # PCHIP interpolation requires monotonically increasing x.
+    
     interp = PchipInterpolator(
         phase_centers,
         template,

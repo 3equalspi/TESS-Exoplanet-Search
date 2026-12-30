@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 TESS exoplanet search - fixed normalization + real transit coverage + fast pre-triage.
 """
@@ -497,7 +497,7 @@ def plot_candidate(lc, tls_results, vet, tic_id, pass_suffix=""):
     fname = os.path.join(SAVE_DIR, f"TIC{tic_id}{fname_suffix}_candidate.png")
     plt.savefig(fname, dpi=150, bbox_inches='tight')
     print(f"  -> Plot saved to {fname}")
-    #plt.show()
+    
 
 RESULTS_LOG = os.path.join(CACHE_DIR, "processed_targets.csv")
 
@@ -651,9 +651,9 @@ if __name__ == "__main__":
                 print(f"  -> Too little of the baseline is actually observed - skipping BLS/TLS for this star.")
                 continue
 
-            # SHORT-period regime: single longest contiguous segment (one
-            # sector, at its own native/lightly pre-binned cadence - no
-            # TLS_MAX_POINTS rebin needed since one segment is already small).
+            
+            
+            
             short_seg = longest_contiguous_segment(lc)
             short_baseline = short_seg.time.value[-1] - short_seg.time.value[0] if len(short_seg.time) > 1 else 0
             short_period_max = min(SHORT_LONG_SPLIT_DAYS, short_baseline / (2 * MIN_TRANSITS))
@@ -665,10 +665,10 @@ if __name__ == "__main__":
             else:
                 print("  -> Short-period regime: longest segment too small for a meaningful search, skipping.")
 
-            # LONG-period regime: full multi-sector baseline (TLS_MAX_POINTS
-            # rebin applies here, which is fine - durations at this period
-            # range are proportionally longer and physically-implausible
-            # short durations are excluded from the BLS duration grid).
+            
+            
+            
+            
             if SHORT_LONG_SPLIT_DAYS < PERIOD_MAX:
                 print(f"  -> Long-period regime: full baseline, {len(lc.time)} points, "
                       f"searching P in [{SHORT_LONG_SPLIT_DAYS}, {PERIOD_MAX}]d")

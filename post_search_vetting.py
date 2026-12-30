@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import argparse
 import csv
 import re
@@ -145,7 +145,7 @@ def review(row, cache, output):
     if not flags:
         flags = ["no_automatic_flags"]
 
-    # Local BLS scan checks whether nearby aliases rival the recorded period. It is diagnostic, not a new verdict.
+    
     local_periods = np.linspace(max(0.5, period * 0.8), min(20.0, period * 1.2), 241)
     try:
         local_power = BoxLeastSquares(t, y).power(local_periods, duration=[min(duration, period * 0.2)])

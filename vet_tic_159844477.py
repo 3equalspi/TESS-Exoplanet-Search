@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 Follow-up vetting for a single TIC (default: 159844477), reusing the data
 loading/cleaning conventions of the main search script.
@@ -38,12 +38,12 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 CACHE_DIR = "tess_lc_cache"
 SAVE_DIR = os.environ.get("TESS_PLOT_DIR", "tess_candidate_plots")
 CANDIDATE_LOG = os.path.join(CACHE_DIR, "candidate_signals.csv")
-FLATTEN_WINDOW = 401              # same as the main pipeline
+FLATTEN_WINDOW = 401              
 BIWEIGHT_WINDOWS_D = [0.5, 0.75, 1.0]
 BLS_DURATIONS = np.array([0.04, 0.08, 0.12, 0.16, 0.20])
 
 
-# ---------------------------------------------------------------- loading
+
 def load_lc(tic, bitmask):
     """Download + stitch like the main script, but WITHOUT flattening."""
     search = lk.search_lightcurve(f"TIC {tic}", mission="TESS", author="SPOC")
@@ -74,7 +74,7 @@ def safe_dy(lc, y):
     return dy
 
 
-# ---------------------------------------------------------- ephemeris
+
 def get_ephemeris(tic, period, epoch, duration):
     if period and epoch and duration:
         return period, epoch, duration
@@ -92,7 +92,7 @@ def get_ephemeris(tic, period, epoch, duration):
     return period, epoch, duration
 
 
-# ---------------------------------------------------------- detrending
+
 def in_transit_mask(t, P, T0, dur, factor=1.0):
     phase = ((t - T0 + P / 2) % P) - P / 2
     return np.abs(phase) < factor * dur
@@ -126,7 +126,7 @@ def prewhiten(t, y, n_freq=8, fmin=0.05, fmax=12.0):
     return y - model, freqs
 
 
-# ---------------------------------------------------------- searches
+
 def run_bls(t, y, dy, pmin=0.5, pmax=10.0, n=20000):
     pmax = min(pmax, (t[-1] - t[0]) / 2)
     periods = np.exp(np.linspace(np.log(pmin), np.log(pmax), n))
@@ -173,7 +173,7 @@ def null_test(t, y, T0, P, dur, observed, n_trials=400, seed=1):
     return float(np.mean(means >= observed)), means
 
 
-# ---------------------------------------------------------- diagnostics
+
 def event_diagnostics(lc_diag, T0, P, dur):
     t = lc_diag.time.value
     have = [c for c in ("sap_bkg", "mom_centr1", "mom_centr2", "quality") if c in lc_diag.columns]
@@ -213,7 +213,7 @@ def tic_parameters(tic, P):
         print("  TIC: " + ", ".join(f"{k}={v:.3g}" for k, v in info.items()))
         if np.isfinite(info["rad"]) and np.isfinite(info["mass"]) and info["rad"] > 0:
             rho = info["mass"] / info["rad"] ** 3
-            t14 = 13.0 * (P / 365.25) ** (1 / 3) * rho ** (-1 / 3) / 24.0  # days, b=0
+            t14 = 13.0 * (P / 365.25) ** (1 / 3) * rho ** (-1 / 3) / 24.0  
             print(f"  expected max central duration ~ {t14*24:.2f} h (rho={rho:.2f} rho_sun)")
             return info, t14
         return info, np.nan
@@ -222,7 +222,7 @@ def tic_parameters(tic, P):
         return {}, np.nan
 
 
-# ---------------------------------------------------------- plotting
+
 def fold_panel(ax, t, y, T0, P, title):
     ph = ((t - T0 + P / 2) % P) - P / 2
     sel = np.abs(ph) < 0.5
@@ -236,7 +236,7 @@ def fold_panel(ax, t, y, T0, P, title):
     ax.set_xlabel("days from mid-transit")
 
 
-# ---------------------------------------------------------- main
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tic", type=int, default=159844477)
@@ -254,14 +254,14 @@ def main():
     cad = float(np.median(np.diff(t)))
     print(f"  {len(t)} points, cadence {cad*24*60:.1f} min, span {t[0]:.2f}-{t[-1]:.2f}")
 
-    # ---- 1. pipeline flatten audit
+    
     print("\n[1] Pipeline detrending audit")
     print(f"  flatten(window_length={FLATTEN_WINDOW}) = {FLATTEN_WINDOW*cad:.2f} d "
           f"({FLATTEN_WINDOW*cad*24:.1f} h) at this cadence")
     y_pipe = np.asarray(clean(lc_raw.flatten(window_length=FLATTEN_WINDOW)).flux.value, float)
     t_pipe = np.asarray(clean(lc_raw.flatten(window_length=FLATTEN_WINDOW)).time.value, float)
 
-    # ---- ephemeris
+    
     P, T0, dur = get_ephemeris(a.tic, a.period, a.epoch, a.duration)
     if not (P and T0 and dur):
         print("  no stored ephemeris: running BLS on 0.75 d biweight to get one")
@@ -270,7 +270,7 @@ def main():
         P, T0, dur = best["period"], best["t0"], best["duration"]
     print(f"  using P={P:.5f} d, T0={T0:.4f}, duration={dur*24:.2f} h")
 
-    # ---- 2. Lomb-Scargle on the un-flattened curve
+    
     print("\n[2] Lomb-Scargle on the UN-flattened light curve")
     freq = np.linspace(0.05, 12, 30000)
     ls = LombScargle(t, y, dy).power(freq)
@@ -290,7 +290,7 @@ def main():
     print("  LS peaks matching the candidate period or a harmonic: "
           + (", ".join(related) if related else "none"))
 
-    # ---- 3. re-detrend + fresh BLS
+    
     print("\n[3] Re-detrending variants and fresh BLS (0.5-10 d)")
     mask = in_transit_mask(t, P, T0, dur, 1.0)
     variants = {"pipeline flatten": (t_pipe, y_pipe, np.interp(t_pipe, t, dy))}
@@ -313,7 +313,7 @@ def main():
               f"depth={best['depth']*1e3:5.2f} ppt  peakSNR={best['peak_snr']:5.1f}  "
               f"{'<- candidate period' if near_P else ''}")
 
-    # ---- 4. event-level tests (on best-detrended series)
+    
     print("\n[4] Event-level tests (biweight 0.75 d, masked)")
     yv = variants["biweight 0.75 d (masked)"][1]
     tab = event_table(t, yv, T0, P, dur)
@@ -335,14 +335,14 @@ def main():
               f"(diff {abs(odd.mean()-even.mean())/sig:.1f} sigma)")
     pval, null_means = null_test(t, yv, T0, P, dur, d.mean())
     print(f"  random-phase null: fraction of random phases with mean depth >= observed = {pval:.3f}")
-    # re-run BLS with the deepest event masked
+    
     bad_tc = tab[worst, 1]
     keepmask = np.abs(t - bad_tc) > 0.5
     best_m, _ = run_bls(t[keepmask], yv[keepmask], dy[keepmask])
     print(f"  BLS after masking +/-0.5 d around epoch {int(tab[worst,0])}: P={best_m['period']:.4f} d, "
           f"depth={best_m['depth']*1e3:.2f} ppt, peakSNR={best_m['peak_snr']:.1f}")
 
-    # ---- 5. flags / background / centroid
+    
     print("\n[5] Quality flags, background and centroids at each event (hard mask off)")
     try:
         lc_diag, _ = load_lc(a.tic, "none")
@@ -350,11 +350,11 @@ def main():
     except Exception as e:
         print(f"  skipped: {type(e).__name__}: {e}")
 
-    # ---- 6. stellar parameters
+    
     print("\n[6] TIC parameters")
     info, t14 = tic_parameters(a.tic, P)
 
-    # ---- verdict
+    
     print("\n[Summary]")
     flags = []
     if related:
@@ -373,7 +373,7 @@ def main():
         flags.append("depth not significant against random phases (red noise)")
     print("  " + ("\n  ".join(f"- {f}" for f in flags) if flags else "no red flags raised by these tests"))
 
-    # ---- figure
+    
     os.makedirs(SAVE_DIR, exist_ok=True)
     fig = plt.figure(figsize=(16, 22))
     gs = fig.add_gridspec(5, 2)

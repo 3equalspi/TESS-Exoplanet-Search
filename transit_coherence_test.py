@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 import os
 import re
 import signal
@@ -188,7 +188,7 @@ def analyze_period(tic_id, period, duration_hours, sector_collection):
     folded.scatter(ax=ax1, c='k', alpha=0.3, label='individual points')
     folded.bin(50).scatter(ax=ax1, c='r', s=30, label='binned')
     ax1.axvline(0, color='b', linestyle='--', alpha=0.5)
-    ax1.set_xlim(-3*duration_hours/24/period, 3*duration_hours/24/period)  # zoom
+    ax1.set_xlim(-3*duration_hours/24/period, 3*duration_hours/24/period)  
     ax1.set_xlabel("Phase")
     ax1.set_ylabel("Normalized flux")
     ax1.set_title(f"Folded light curve (P={period:.5f} d, T0={epoch:.2f})")
@@ -222,9 +222,9 @@ def analyze_period(tic_id, period, duration_hours, sector_collection):
         "reduced_chi2": reduced_chi2,
     }
 
-# -----------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------
+
+
+
 if __name__ == "__main__":
     print(f"Running per‑transit coherence test for TIC {TARGET_TIC} (η¹ Dor)")
     sectors = get_cleaned_sectors(TARGET_TIC)

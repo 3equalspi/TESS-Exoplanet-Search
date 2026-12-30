@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """Small deterministic BLS benchmark with injected transits and noise-only controls.
 
 This measures recovery on synthetic light curves, not astrophysical false-positive rates.

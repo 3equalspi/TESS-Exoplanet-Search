@@ -36,19 +36,19 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
     if not np.isfinite(cadence) or cadence <= 0:
         return []
     if durations is None:
-        # Long, smooth stellar variability is frequently mistaken for a single
-        # transit when the search allows half-day boxes. Keep this event scan
-        # focused on the duration range typical of transit-like dips; wider
-        # variability remains visible in the light curve and is handled by the
-        # periodic/variability checks.
+        
+        
+        
+        
+        
         durations = np.array([0.5, 1, 2, 3, 4, 6, 8], dtype=float) / 24
     durations = np.asarray(durations, dtype=float)
     durations = durations[np.isfinite(durations) & (durations >= 2 * cadence)]
     events = []
     for duration in durations:
         step = max(1, int(duration / (4 * cadence)))
-        # Two interleaved center grids reduce misses from an event between
-        # sampled centers without making the search cadence-by-cadence.
+        
+        
         offsets = sorted({0, step // 2})
         for offset in offsets:
             for center_i in range(offset, len(t), step):
@@ -60,10 +60,10 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                 left = np.arange(l0, l1)
                 right = np.arange(r0, r1)
                 outside = np.concatenate((left, right))
-                # Do not score a box whose apparent depth is based on a few
-                # points or whose event window crosses an observing gap. A
-                # gap can otherwise leave one short cluster of low points
-                # looking like a well-measured dip.
+                
+                
+                
+                
                 expected_inside = duration / cadence
                 if (len(inside) < max(3, int(np.ceil(0.6 * expected_inside)))
                         or len(left) < 4 or len(right) < 4):
@@ -72,7 +72,7 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                     continue
                 xo = t[outside] - center
                 yo = y[outside]
-                # Robustly clip local baseline outliers before the linear fit.
+                
                 med = float(np.median(yo))
                 scatter = 1.4826 * float(np.median(np.abs(yo - med)))
                 if not np.isfinite(scatter) or scatter <= 0:
@@ -80,9 +80,9 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                 if not np.isfinite(scatter) or scatter <= 0:
                     continue
                 quick_depth = med - float(np.median(y[inside]))
-                # This is only a cheap rejection gate. Keep it from assuming
-                # every cadence is independent; the final score below uses
-                # an explicit correlated-noise floor.
+                
+                
+                
                 quick_snr = quick_depth / max(
                     scatter / np.sqrt(min(len(inside), 10)), 1e-12
                 )
@@ -101,10 +101,10 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                     local_noise = scatter
                 white_error = local_noise * np.sqrt(1 / len(inside) + 1 / len(outside))
 
-                # Estimate correlated noise on transit-like time scales.
-                # Cadence-level scatter alone makes smooth stellar waves look
-                # artificially significant because thousands of adjacent
-                # samples are not independent measurements.
+                
+                
+                
+                
                 block_residuals = []
                 for seg0, seg1 in ((l0, l1), (r0, r1)):
                     if seg1 - seg0 < 3:
@@ -120,11 +120,11 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                     red_noise = 1.4826 * float(np.median(np.abs(block_residuals - block_center)))
                 else:
                     red_noise = 0.0
-                # ``red_noise`` is already the scatter of time-binned
-                # residuals on roughly the event timescale. Dividing it by
-                # sqrt(number of baseline blocks) treated correlated stellar
-                # variability as independent and made long smooth wiggles
-                # appear at enormous SNR. Retain it as a noise floor.
+                
+                
+                
+                
+                
                 red_error = red_noise
                 depth_err = float(np.hypot(white_error, red_error))
                 snr = depth / max(depth_err, 1e-12)
@@ -142,7 +142,7 @@ def search_dip_events(time, flux, flux_err=None, durations=None, min_snr=6.0,
                     "baseline_flux": float(np.median(local_base)),
                 })
 
-    # Merge detections of the same physical dip across center and duration grids.
+    
     events.sort(key=lambda event: event["snr"], reverse=True)
     unique = []
     for event in events:

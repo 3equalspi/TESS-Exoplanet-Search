@@ -70,7 +70,7 @@ class TargetSelectionTests(unittest.TestCase):
         tmp = Path(".test_qlp_cache")
         tmp.mkdir(exist_ok=True)
         try:
-            # Match the actual MAST QLP sector-list format: headerless TIC, RA, Dec.
+            
             (tmp / "qlp_targets_s0001.csv").write_text("101,10,20\n", encoding="utf-8")
             (tmp / "qlp_targets_s0002.csv").write_text("101,10,20\n202,30,-5\n", encoding="utf-8")
             with patch("unsearched_targets.CACHE_DIR", str(tmp)):

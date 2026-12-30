@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+
 """
 Candidate dossier for one TIC: light curve, search, transit fit and a battery of
 vetting tests, written to a folder with figures, a CSV light curve, a JSON summary
@@ -41,8 +41,8 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 PIXEL_ARCSEC = 21.0
 TESS_ORBIT_D = 13.7
-CHECKS = []          # (name, status, detail)
-NUM = {}             # numbers for the JSON summary
+CHECKS = []          
+NUM = {}             
 
 
 def check(name, status, detail):
@@ -66,7 +66,7 @@ def safe(name, fn, *args, **kw):
         return None
 
 
-# ------------------------------------------------------------ catalogs
+
 def tic_identity(tic):
     from astroquery.mast import Catalogs
     tab = Catalogs.query_criteria(catalog="TIC", ID=int(tic))
@@ -127,7 +127,7 @@ def gaia_ruwe(coord):
     return fl(res[0]["RUWE"][0])
 
 
-# ------------------------------------------------------------ light-curve helpers
+
 def expected_t14(P, info):
     r, m = info["rad"], info["mass"]
     if not (np.isfinite(r) and np.isfinite(m) and r > 0 and m > 0):
@@ -155,7 +155,7 @@ def event_table(t, y, T0, P, dur, cad):
     """Per-event depth with a local linear baseline. Columns: n, tc, depth, err, n_in."""
     rows = []
     need_in = max(2, int(0.5 * dur / cad))
-    # Keep neighboring event windows separate for short-period signals.
+    
     half = min(2.5 * dur + 0.1, 0.45 * P)
     n0 = int(np.floor((t[0] - T0) / P))
     n1 = int(np.ceil((t[-1] - T0) / P))
@@ -205,8 +205,8 @@ def fit_transit(t, y, dy, T0, P, dur, depth0):
     if len(x) < 30:
         return None
     p0 = [0.0, min(max(depth0, 1e-4), 0.4), dur, 0.2]
-    # Keep the fitted event transit-like. The old upper bound let T14 expand
-    # beyond the orbital period when BLS selected a duration at its grid edge.
+    
+    
     max_t14 = min(3 * dur, 0.2 * P)
     if max_t14 <= 0.3 * dur:
         return None
@@ -219,10 +219,10 @@ def fit_transit(t, y, dy, T0, P, dur, depth0):
 
 def bls_search(t, y, dy, durs, pmin, pmax):
     model = BoxLeastSquares(t, y, dy)
-    # Astropy's default grid scales as baseline**2 / min(duration). For a
-    # multi-year TESS baseline this can allocate hundreds of millions of
-    # trial periods before a post-hoc size check can run. Estimate its size
-    # first, then ask Astropy for a bounded grid directly.
+    
+    
+    
+    
     baseline = float(np.nanmax(t) - np.nanmin(t))
     if baseline <= 0 or not len(durs):
         raise ValueError("BLS needs a positive time baseline and at least one duration")
@@ -241,7 +241,7 @@ def bls_search(t, y, dy, durs, pmin, pmax):
             "duration": float(res.duration[i]), "depth": float(res.depth[i]),
             "sde": float((p[i] - np.nanmean(p)) / (np.nanstd(p) + 1e-12)),
             "peak_snr": float((p[i] - med) / mad)}
-    # distinct alternative peaks
+    
     alts, order = [], np.argsort(p)[::-1]
     for j in order:
         if all(abs(res.period[j] - a_) / a_ > 0.02 for a_ in alts):
@@ -261,7 +261,7 @@ def orbit_alias(P):
     return hits
 
 
-# ------------------------------------------------------------ difference imaging
+
 def target_pixel(tpf, coord, nx, ny):
     try:
         x0, y0 = (float(c) for c in tpf.wcs.world_to_pixel(coord))
@@ -356,7 +356,7 @@ def load_tpfs(a, coord, source, sec, tab_by_sector):
     return [(t_, "ffi") for t_ in sr.download_all(cutout_size=a.cutout_size, quality_bitmask="hard")]
 
 
-# ------------------------------------------------------------ plots
+
 def plot_overview(t, y, yflat, trend, sec, T0, P, path, title):
     groups = sorted(set(sec.tolist()))[:8] if sec is not None else [None]
     fig, axes = plt.subplots(len(groups), 2, figsize=(15, 2.6 * len(groups)), squeeze=False)
@@ -471,7 +471,7 @@ def plot_diff_images(results, neigh, coord, path):
     plt.tight_layout(); fig.savefig(path, dpi=120); plt.close(fig)
 
 
-# ------------------------------------------------------------ main
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tic", type=int, help="TESS Input Catalog identifier; if omitted, you will be prompted")
@@ -520,7 +520,7 @@ def main():
         print(f"    TIC {tn}: {sep:5.1f}\"  Tmag {tm:5.2f}  {ratio:7.2f}x target")
     print(f"  neighbour flux inside a {ap_arcsec:.0f}\" aperture: {R_ap:.2f}x the target")
 
-    # ---- light curve
+    
     print("\n[1] Light curve")
     lc, source = None, None
     if a.source in ("auto", "spoc"):
@@ -550,7 +550,7 @@ def main():
     NUM["light_curve"] = {"source": source, "n_points": int(len(t)), "cadence_min": cad * 1440,
                           "scatter_ppt": p2p * 1e3}
 
-    # ---- LS
+    
     freq = np.linspace(0.05, 12, 30000)
     ls = LombScargle(t, y, dy).power(freq)
     peaks = []
@@ -561,7 +561,7 @@ def main():
             break
     print("  top Lomb-Scargle periods of the un-flattened curve (d): " + ", ".join(f"{1/f:.3f}" for f in peaks))
 
-    # ---- search
+    
     print("\n[2] Period search")
     if a.period and a.epoch and a.duration:
         P, T0, dur = a.period, a.epoch, a.duration
@@ -597,7 +597,7 @@ def main():
                         "search_duration_d": search_duration,
                         "sde": None if res is None else sde}
 
-    # ---- detrend with the transits masked
+    
     mask = v.in_transit_mask(t, P, T0, dur, 1.0)
     yflat, trend = v.biweight_detrend(t, y, a.window, mask)
     tab = event_table(t, yflat, T0, P, dur, cad)
@@ -622,7 +622,7 @@ def main():
                       "rp_rs": rp_rs, "rp_rjup": None if not np.isfinite(rp_rj) else rp_rj}
         t14max = expected_t14(P, info)
         snr_fit = depth / derr if derr > 0 else np.nan
-        # ---- checks
+        
         if np.isfinite(snr_fit):
             st = "PASS" if snr_fit >= 7.1 and (res is None or sde >= 9) else ("WARN" if snr_fit >= 7.1 else "FAIL")
             check("Signal significance", st, f"depth SNR {snr_fit:.1f}" + ("" if res is None else f", BLS SDE {sde:.1f}"))
@@ -641,7 +641,7 @@ def main():
             check("Cadence", "WARN", f"cadence {cad*1440:.0f} min gives <3 points per transit")
     dur = dur_fit if fit is not None else dur
 
-    # ---- aliases / systematics
+    
     print("\n[4] Aliases and systematics")
     hits = orbit_alias(P)
     check("TESS orbit alias", "FAIL" if hits else "PASS", f"P near {', '.join(hits)}" if hits else f"P={P:.3f} d not near the 13.7 d orbit")
@@ -663,7 +663,7 @@ def main():
         st = "FAIL" if np.any(vals <= 0) else ("PASS" if spread < 0.3 else "WARN")
         check("Detrending stability", st, "mean depth " + ", ".join(f"{k} d: {val*1e3:.2f} ppt" for k, val in stab.items()))
 
-    # ---- event-level
+    
     print("\n[5] Event-level tests")
     tab = event_table(t, yflat, T0, P, dur, cad)
     null_means, obs_mean = np.array([]), np.nan
@@ -710,7 +710,7 @@ def main():
     else:
         check("Number of events", "FAIL", "fewer than 3 usable events at this ephemeris")
 
-    # ---- crowding
+    
     print("\n[6] Crowding and pixel-level checks")
     if source == "FFI":
         st = "PASS" if R_ap < 0.3 else ("WARN" if R_ap < 1.5 else "FAIL")
@@ -752,7 +752,7 @@ def main():
         elif not any(c[0] == "Difference imaging" for c in CHECKS):
             check("Difference imaging", "N/A", "too few events with pixel data")
 
-    # ---- catalogs
+    
     if not a.skip_catalogs:
         print("\n[7] Catalog checks")
         ruwe = safe("Gaia RUWE", gaia_ruwe, coord)
@@ -772,7 +772,7 @@ def main():
             check("NASA Exoplanet Archive", "INFO",
                   ("confirmed: " + ", ".join(r.get("pl_name", "?") for r in known)) if known else "no confirmed planet for this TIC")
 
-    # ---- figures and files
+    
     print("\n[8] Writing outputs")
     safe("Overview figure", plot_overview, t, y, yflat, trend, sec, T0, P, os.path.join(outdir, "fig_overview.png"), f"TIC {tic}")
     if res is not None:
